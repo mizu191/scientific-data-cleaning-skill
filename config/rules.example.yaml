@@ -1,0 +1,29 @@
+# 字段级清洗规则示例（外置配置，供 clean.py 薄驱动层读取）
+# 正式案例需依据数据字典/工单重写本文件；本文件仅演示结构与取值，不冒充正式答案。
+rules_version: "1"
+case_id: "example-case"
+generated_from: "example dictionary (illustrative)"
+
+fields:
+  - field: "sample_id"
+    action: keep
+    dtype: categorical
+    is_key: true
+    key_norm: "strip + lower + fullwidth-space collapse"
+    reason: "字典: 主键，用于去重"
+
+  - field: "conc_mgL"
+    action: convert
+    dtype: numeric
+    unit_conversion: { from: "mg/L", to: "μg/mL", factor: "1", note: "1 mg/L == 1 μg/mL" }
+    missing_policy: mark
+    outlier_policy: flag
+    outlier_criteria: "dict_range"
+    qc_range: [0.0, null]
+    reason: "字典: 浓度字段，单位换算恒等；仅标记异常不剔除"
+
+  - field: "detected"
+    action: flag
+    dtype: text
+    missing_policy: mark
+    reason: "字典: 区分未检测/低于检出限/缺失/真值0，不把<LOD改成0"
