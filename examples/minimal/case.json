@@ -1,0 +1,15 @@
+{
+  "case_id": "synthetic-minimal-example",
+  "tables": [{"path": "raw.csv"}],
+  "output_contract": {
+    "properties": {
+      "case_id": {"type": "string"},
+      "status": {"type": "string"},
+      "cleaned_table": {"type": "string"},
+      "quality_report": {"type": "string"},
+      "change_records": {"type": "string"},
+      "summary": {"type": "object"},
+      "uncertainty": {"type": "array"}
+    }
+  }
+}

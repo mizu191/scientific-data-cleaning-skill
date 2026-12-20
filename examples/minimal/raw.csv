@@ -1,0 +1,9 @@
+sample_id,conc,unit,note
+A-01,1.5,mg/L,
+A-02,-999,mg/L,missing
+A-02,1.2,mg/L,more complete
+A-03,ND,mg/L,not detected
+A-04,120,mg/L,flag only
+A-05,0,mg/L,true zero
+A-06,<0.1,mg/L,below LOD
+A-07,2.0,Ã‚Âµg/mL,mojibake

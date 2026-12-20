@@ -1,43 +1,45 @@
 # 科研数据清洗与处理 Skill
 
-一个可被 Agent 调用的科研数据清洗技能，聚焦**缺失值、异常值、重复记录、格式与单位转换、数据质量报告**五类处理，产出可复核、可复跑的清洗结果。
+面向科研表格和已发表聚合表转录的可执行清洗技能，覆盖缺失值、异常值、重复记录、编码/格式与单位转换、跨表主键核对及字段级数据质量报告。每个案例保留原始快照、逐格审计、变更记录和独立复核结果。
 
 本仓库是 [Agentic Science Playground](https://play.bohrium.com) 题目「科研数据清洗与处理」（`challenge-a0e888fa`）的公开作品。
 
+## 快速运行
+
+```bash
+python scripts/run_case.py \
+  --case /input/case.json --task /input/task.md --input-dir /input \
+  --rules /app/work/rules.json --work /app/work --output /app/output
+python scripts/verify_report.py --output /app/output
+```
+
+规则必须依据实际数据字典和工单生成；结构可参考 `config/rules.example.json`。流水线不插补缺失值、不推断总体统计、不擅自删除重复行。无法确定的来源值、单位和契约字段均明确保留为未决项。
+
 ## 目录
 
-- `SKILL.md` —— Skill 本体（含 YAML frontmatter 与完整协议，11 步工作流 + 铁律）
-- `references/protocol.md` —— 详细处理协议与可复现代码模式（编码检测、mojibake 反转、数值解析、异常检测、去重、单位换算）
-- `references/templates.md` —— 数据字典 / 字段级规则 / 质量报告 / `result.json` 默认契约模板
-- `scripts/clean.py` —— 可复用清洗函数库 + 最小 CLI
-- `scripts/verify_report.py` —— 报告 ↔ 结果表 一致性自检
-- `config/rules.example.yaml` —— 外置字段级规则配置示例
-- `examples/example.md` —— 最小调用示例（示意，非正式案例结果）
-- `SUBMISSION.md` —— 提交说明（好任务 / 好作品 / 好效果）
+- `SKILL.md`：触发条件、执行步骤、判定口径、输出与异常处理；
+- `scripts/run_case.py`：确定性端到端流水线；
+- `scripts/clean.py`：编码、数值、去重等可复用函数；
+- `scripts/verify_report.py`：原始快照—逐格审计—清洗表—报告的独立复核；
+- `references/protocol.md`：规则 schema、算法口径和计数定义；
+- `references/templates.md`：实际输出结构与示例字段；
+- `config/`：JSON 与 YAML 规则模板；
+- `examples/`：可直接运行的合成最小示例；
+- `tests/`：核心、端到端重复运行及故障/篡改测试；
+- `SUBMISSION.md`：任务价值、使用方法和效果证据。
 
-## 核心原则
+## 依赖
 
-1. 先读数据字典、字段语义、逐指标单位/QC 规则与清洗工单，再碰数据。
-2. **绝不插补缺失或无效的来源值**——只标记 + 说明。
-3. **绝不从已发表的聚合表推断总体统计**。
-4. 区分「未检测 / 低于检出限 / 录入缺失 / 真值 0」。
-5. 每个改动留痕：`原始值 → 新值 → 规则 ID → 依据`。
-6. **跨表主键对齐**：同一实体在多表出现时对齐；同指标统一单位后核对，不一致标冲突，不取均值。
-7. 报告数字与结果表逐项一致（跑 `verify_report.py` 自检，含不插补/不推断自检）。
+Python 3.10+，pandas、NumPy；评测环境提供 scientific-python。核心流水线使用标准库 CSV/JSON 与 Decimal。只有读取 YAML 规则时才需要环境已有 PyYAML，JSON 规则无此依赖。
 
-## 依赖与运行
+## 本地验证
 
-- Python 3.9+，`pandas`、`numpy`（评测环境已提供 scientific-python 工具）。
-- 脚本为纯文本，可直接 `python scripts/clean.py --help` 查看用法。
-- 自检：`python scripts/verify_report.py --report quality_report.md --table cleaned.csv --keys sample_id --changes change_records.json --result result.json`
+```bash
+python -m unittest discover -s tests -p "test_*.py" -v
+```
 
-## 如何复用 / 二次开发
-
-1. **换数据**：把 `config/rules.example.yaml` 按你的数据字典改写（字段语义、单位换算、QC 范围、真实主键、缺失哨兵）。
-2. **写薄驱动层**：`import` `scripts/clean.py` 里的 `parse_table` / `try_mojibake_reverse` / `dedupe` / `align_across` / `reconcile_same_metric` / `build_report` / `verify_report`，按 13 步工作流串起来。
-3. **改规则**：规则外置在 `rules.yaml`，改规则即重跑，增量更新只对新行追加变更记录。
-4. **换领域**：本 Skill 面向「已发表聚合表转录 + 注入故障」的结构化表格修复，不适用于原始实验数据建模、统计推断与出版级排版。
+若沙箱不允许系统临时目录，可预建可写目录并设置 `CLEANING_TEST_ROOT`。全部测试数据均在运行时合成，不含正式案例或隐藏答案。
 
 ## 许可
 
-本作品为公开提交示例，供学习与复用。
+公开示例，供学习、复用和二次开发。

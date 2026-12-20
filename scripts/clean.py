@@ -214,7 +214,10 @@ def parse_number(x):
     if re.fullmatch(r"[+-]?\d{1,3}(,\d{3})+(\.\d+)?([eE][+-]?\d+)?", s):
         s = s.replace(",", "")
     try:
-        return Decimal(s), "ok"
+        value = Decimal(s)
+        if not value.is_finite():
+            return x, "unparsable"
+        return value, "ok"
     except (InvalidOperation, ValueError):
         return x, "unparsable"
 
@@ -227,15 +230,18 @@ def classify_missing(value):
     """把单元格归类到四类语义之一 + true_zero。"""
     if value is None:
         return "missing"
+    if isinstance(value, float) and math.isnan(value):
+        return "missing"
     s = str(value).strip().lower()
-    if s in _MISSING_TOKENS:
-        return "sentinel"
-    if s.startswith("<"):
+    # 显式语义先于通用哨兵：ND 是“未检测”，不是普通的录入缺失。
+    if s in {"nd", "not detected", "未检测", "n.d.", "n/d"}:
+        return "not_detected"
+    if s.startswith("<") or s in {"低于检出限", "低于定量限"}:
         return "below_lod"
     if s in {"0", "0.0", "0.00", "+0", "-0"}:
         return "true_zero"
-    if s in {"nd", "not detected", "未检测", "n.d.", "低于检出限", "<lod", "<loq"}:
-        return "not_detected"
+    if s in _MISSING_TOKENS:
+        return "sentinel"
     return None  # 非缺失
 
 
@@ -288,8 +294,8 @@ def robust_z_bounds(series: pd.Series, k: float = 3.0):
 # ---------------------------------------------------------------------------
 
 def norm_key(value) -> str:
-    return (str(value).strip().lower().replace("\u3000", " ")
-            .replace("  ", " "))
+    """仅供主键比较的归一化：不改变输出中的原始键值。"""
+    return " ".join(str(value).replace("\u3000", " ").strip().lower().split())
 
 
 def build_key(df: pd.DataFrame, keys: list[str]) -> pd.Series:
@@ -315,13 +321,15 @@ def dedupe(df: pd.DataFrame, keys: list[str], priority: list[str] | None = None)
 # ---------------------------------------------------------------------------
 
 def convert_unit(value, src: str, dst: str, factors: dict):
+    v = Decimal(str(value))
+    if not v.is_finite():
+        raise ValueError("缺失或非有限数值不能换算")
     if src == dst:
-        return value
+        return v
     key = (src, dst)
     if key not in factors:
         raise KeyError(f"未声明单位换算: {src} -> {dst}")
     factor, note = factors[key]
-    v = Decimal(str(value))
     return v * Decimal(str(factor))
 
 
@@ -356,10 +364,11 @@ def reconcile_same_metric(values_by_table: dict, factors: dict,
         src = src_unit_by_table.get(t, dst_unit)
         try:
             converted[t] = convert_unit(v, src, dst_unit, factors)
-        except KeyError:
-            converted[t] = None  # 单位未知，标记
+        except (KeyError, ValueError, InvalidOperation):
+            converted[t] = None  # 单位未知或值不可换算，标记而不推断
     vals = [x for x in converted.values() if x is not None]
-    conflict = len(set(str(x) for x in vals)) > 1
+    # Decimal equality avoids false conflicts between 1.5 and 1.50.
+    conflict = len(set(vals)) > 1
     return converted, conflict
 
 
@@ -381,9 +390,9 @@ def build_report(df: pd.DataFrame, changes: list[dict], meta: dict) -> dict:
 
 
 def _count_missing(series: pd.Series) -> int:
-    """缺失 = NaN/None + 空字符串（与哨兵值无关，哨兵应先被标记）。"""
-    s = series.astype(str)
-    return int(series.isna().sum() + (s == "").sum() + (s == "nan").sum())
+    """缺失 = NaN/None + 空字符串（每格只计一次）。"""
+    mask = series.isna() | series.astype(str).eq("")
+    return int(mask.sum())
 
 
 def verify_report(report: dict, df: pd.DataFrame) -> list[str]:
