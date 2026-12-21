@@ -1,15 +1,19 @@
 {
-  "case_id": "synthetic-minimal-example",
-  "tables": [{"path": "raw.csv"}],
+  "case_id": "synthetic-contract-v4",
+  "input_files": [
+    {"name": "raw.csv", "role": "table"},
+    {"name": "dictionary.json", "role": "dictionary"}
+  ],
   "output_contract": {
     "properties": {
       "case_id": {"type": "string"},
       "status": {"type": "string"},
-      "cleaned_table": {"type": "string"},
-      "quality_report": {"type": "string"},
-      "change_records": {"type": "string"},
+      "cleaned_table": {"type": "string", "value": "deliverables/final.csv"},
+      "quality_report": {"type": "string", "value": "deliverables/report.json"},
+      "change_records": {"type": "string", "value": "deliverables/changes.jsonl"},
       "summary": {"type": "object"},
-      "uncertainty": {"type": "array"}
+      "uncertainty": {"type": "array"},
+      "verification": {"type": "string", "value": "deliverables/verification.json"}
     }
   }
 }

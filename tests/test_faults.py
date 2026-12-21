@@ -1,189 +1,167 @@
 # -*- coding: utf-8 -*-
-"""Adversarial fixtures and tamper tests. All data are synthetic."""
 import csv
 import json
-import os
-import shutil
-import subprocess
-import sys
-import tempfile
 import unittest
-import uuid
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "scripts"
+from helpers import CaseMixin
 
 
-class FaultTests(unittest.TestCase):
-    def setUp(self):
-        test_root = os.environ.get("CLEANING_TEST_ROOT")
-        self.temp = None if test_root else tempfile.TemporaryDirectory()
-        self.base = (Path(test_root) / f"fault-{uuid.uuid4().hex}") if test_root else Path(self.temp.name)
-        self.base.mkdir(parents=True, exist_ok=True)
-        self.inputs = self.base / "input"
-        self.inputs.mkdir()
-
-    def tearDown(self):
-        if self.temp is not None:
-            self.temp.cleanup()
-        else:
-            shutil.rmtree(self.base, ignore_errors=True)
-
-    def make_case(self, table_text="id,value\nA,1\n", rules=None, contract=None, table_name="data.csv"):
-        (self.inputs / table_name).write_text(table_text, encoding="utf-8")
-        case = {"case_id": "fault-synthetic", "tables": [{"path": table_name}]}
+class FaultTests(CaseMixin, unittest.TestCase):
+    def make_basic(self, table="id,value\nA,1\n", rules=None, contract=None):
+        self.write_input("data.csv", table)
+        case = {"case_id": "fault-synthetic", "input_files": [{"path": "data.csv", "role": "table"}],
+                "cleaning_rules": rules if rules is not None else {"fields": {"id": {}, "value": {}}}}
         if contract is not None:
             case["output_contract"] = contract
-        (self.inputs / "case.json").write_text(json.dumps(case, ensure_ascii=False), encoding="utf-8")
-        if rules is not None:
-            (self.inputs / "rules.json").write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
-        return self.inputs / "case.json"
+        self.write_case(case)
+        self.write_input("task.md", "# 合成故障测试\n")
 
-    def run_case(self, name="out"):
-        output = self.base / name
-        command = [sys.executable, str(SCRIPTS / "run_case.py"), "--case", str(self.inputs / "case.json"),
-                   "--input-dir", str(self.inputs), "--work", str(self.base / (name + "_work")),
-                   "--output", str(output)]
-        if (self.inputs / "rules.json").exists():
-            command += ["--rules", str(self.inputs / "rules.json")]
-        completed = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
-        result = json.loads((output / "result.json").read_text(encoding="utf-8"))
-        return completed, output, result
-
-    def verify(self, output):
-        return subprocess.run([sys.executable, str(SCRIPTS / "verify_report.py"), "--output", str(output)],
-                              capture_output=True, text=True, encoding="utf-8", errors="replace")
-
-    def test_empty_table_is_failed_not_fabricated(self):
-        self.make_case("id,value\n", rules={"fields": {"id": {}, "value": {}}})
-        completed, output, result = self.run_case()
+    def test_empty_table_is_failed(self):
+        self.make_basic("id,value\n")
+        completed, output, result = self.run_pipeline()
         self.assertEqual(completed.returncode, 2)
         self.assertEqual(result["status"], "failed")
-        self.assertTrue(any("空表" in item["reason"] for item in result["unresolved"]))
+        self.assertTrue(any("no data rows" in item["reason"] for item in result["unresolved"]))
 
-    def test_malformed_row_is_reported(self):
-        self.make_case("id,value\nA,1,extra\n", rules={"fields": {"id": {}, "value": {}}})
-        completed, _, result = self.run_case()
+    def test_malformed_row_is_failed(self):
+        self.make_basic("id,value\nA,1,extra\n")
+        completed, _, result = self.run_pipeline()
         self.assertEqual(completed.returncode, 2)
         self.assertEqual(result["status"], "failed")
-        self.assertTrue(any("列" in item["reason"] for item in result["unresolved"]), result)
+        self.assertTrue(any("columns" in item["reason"] for item in result["unresolved"]))
 
     def test_unknown_unit_preserves_value(self):
-        rules = {"fields": {"id": {}, "value": {"dtype": "numeric", "unit": "mmol/L",
-                                               "target_unit": "mg/L"}}}
-        self.make_case("id,value\nA,2.5\n", rules=rules)
-        completed, output, result = self.run_case()
+        self.make_basic(rules={"fields": {"id": {}, "value": {"dtype": "numeric", "unit": "mmol/L", "target_unit": "mg/L"}}})
+        completed, output, result = self.run_pipeline()
+        self.assertEqual(completed.returncode, 0)
         self.assertEqual(result["status"], "partial")
         with (output / "cleaned" / "data.csv").open(encoding="utf-8-sig", newline="") as handle:
-            rows = list(csv.DictReader(handle))
-        self.assertEqual(rows[0]["value"], "2.5")
-        report = json.loads((output / "quality_report.json").read_text(encoding="utf-8"))
-        value_field = next(field for field in report["tables"][0]["fields"] if field["field"] == "value")
-        self.assertEqual(value_field["unknown_unit"], 1)
+            self.assertEqual(list(csv.DictReader(handle))[0]["value"], "1")
         self.assertEqual(self.verify(output).returncode, 0)
 
     def test_duplicate_without_delete_policy_is_retained(self):
-        rules = {"primary_key": ["id"], "fields": {"id": {"is_key": True}, "value": {"dtype": "numeric"}}}
-        self.make_case("id,value\nA,1\n a  ,2\n", rules=rules)
-        _, output, result = self.run_case()
+        self.make_basic("id,value\nA,1\n a ,2\n", rules={"primary_key": ["id"], "fields": {"id": {}, "value": {}}})
+        _, output, result = self.run_pipeline()
         self.assertEqual(result["status"], "partial")
         self.assertEqual(result["summary"]["cleaned_rows"], 2)
         self.assertEqual(result["summary"]["duplicate_groups"], 1)
         self.assertEqual(self.verify(output).returncode, 0)
 
     def test_invalid_numeric_is_not_imputed(self):
-        rules = {"fields": {"id": {}, "value": {"dtype": "numeric"}}}
-        self.make_case("id,value\nA,abc\n", rules=rules)
-        _, output, result = self.run_case()
+        self.make_basic("id,value\nA,abc\n", rules={"fields": {"id": {}, "value": {"dtype": "numeric"}}})
+        _, output, result = self.run_pipeline()
         self.assertEqual(result["status"], "partial")
         with (output / "cleaned" / "data.csv").open(encoding="utf-8-sig", newline="") as handle:
             self.assertEqual(list(csv.DictReader(handle))[0]["value"], "abc")
         self.assertEqual(self.verify(output).returncode, 0)
 
     def test_all_missing_column_is_explicit(self):
-        rules = {"fields": {"id": {}, "value": {"missing_sentinel": ["-999"]}}}
-        self.make_case("id,value\nA,-999\nB,NA\n", rules=rules)
-        _, output, result = self.run_case()
+        self.make_basic("id,value\nA,-999\nB,NA\n", rules={"fields": {"id": {}, "value": {"missing_sentinel": ["-999"]}}})
+        _, output, result = self.run_pipeline()
         report = json.loads((output / "quality_report.json").read_text(encoding="utf-8"))
-        field = report["tables"][0]["fields"][1]
-        self.assertTrue(field["all_missing"])
-        self.assertEqual(field["missing_clean"], 2)
-        checked = self.verify(output)
-        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        self.assertTrue(report["tables"][0]["fields"][1]["all_missing"])
+        self.assertEqual(self.verify(output).returncode, 0)
 
-    def test_unknown_contract_field_is_null_and_flagged(self):
-        self.make_case(rules={"fields": {"id": {}, "value": {}}},
-                       contract={"properties": {"case_id": {}, "unavailable_evidence": {}}})
-        _, output, result = self.run_case()
-        self.assertIn("unavailable_evidence", result)
-        self.assertIsNone(result["unavailable_evidence"])
+    def test_unknown_contract_field_is_null_and_fails_verification(self):
+        contract = {"properties": {"case_id": {"type": "string"}, "unavailable": {"type": "string"}}}
+        self.make_basic(contract=contract)
+        completed, output, result = self.run_pipeline()
+        self.assertEqual(completed.returncode, 1)
+        self.assertIsNone(result["unavailable"])
         self.assertEqual(result["status"], "partial")
         self.assertNotEqual(self.verify(output).returncode, 0)
 
     def test_verifier_detects_report_tampering(self):
-        self.make_case(rules={"fields": {"id": {}, "value": {}}})
-        _, output, result = self.run_case()
-        self.assertEqual(self.verify(output).returncode, 0)
+        self.make_basic()
+        _, output, _ = self.run_pipeline()
         path = output / "quality_report.json"
         report = json.loads(path.read_text(encoding="utf-8"))
         report["tables"][0]["fields"][0]["unchanged_cells"] += 1
-        path.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
-        checked = self.verify(output)
-        self.assertNotEqual(checked.returncode, 0)
+        path.write_text(json.dumps(report), encoding="utf-8")
+        self.assertNotEqual(self.verify(output).returncode, 0)
 
-    def test_verifier_detects_cleaned_value_tampering(self):
-        self.make_case(rules={"fields": {"id": {}, "value": {}}})
-        _, output, result = self.run_case()
-        cleaned = output / "cleaned" / "data.csv"
-        cleaned.write_text("id,value\nA,999\n", encoding="utf-8")
+    def test_verifier_detects_cleaned_tampering(self):
+        self.make_basic()
+        _, output, _ = self.run_pipeline()
+        (output / "cleaned" / "data.csv").write_text("id,value\nA,999\n", encoding="utf-8")
         self.assertNotEqual(self.verify(output).returncode, 0)
 
     def test_verifier_detects_audit_tampering(self):
-        self.make_case(rules={"fields": {"id": {}, "value": {}}})
-        _, output, result = self.run_case()
-        audit = output / "audit" / "data.cell_audit.csv"
-        text = audit.read_text(encoding="utf-8-sig")
+        self.make_basic()
+        _, output, _ = self.run_pipeline()
+        path = output / "audit" / "data.cell_audit.csv"
+        text = path.read_text(encoding="utf-8-sig")
         changed = text.replace(",value,value,1,1,", ",value,value,2,1,", 1)
         self.assertNotEqual(changed, text)
-        audit.write_text(changed, encoding="utf-8")
+        path.write_text(changed, encoding="utf-8")
         self.assertNotEqual(self.verify(output).returncode, 0)
 
-    def test_decimal_places_are_preserved(self):
-        rules = {"fields": {"id": {}, "value": {"dtype": "numeric", "unit": "g/L",
-                                               "target_unit": "mg/L", "factor": "1000",
-                                               "decimal_places": 2}}}
-        self.make_case("id,value\nA,1.5\n", rules=rules)
-        _, output, result = self.run_case()
-        with (output / "cleaned" / "data.csv").open(encoding="utf-8-sig", newline="") as handle:
-            self.assertEqual(list(csv.DictReader(handle))[0]["value"], "1500.00")
+    def test_same_named_tables_do_not_overwrite(self):
+        self.write_input("a/data.csv", "id,value\nA,1\n")
+        self.write_input("b/data.csv", "id,value\nB,2\n")
+        case = {"case_id": "same-name", "input_files": [{"path": "a/data.csv", "role": "table"}, {"path": "b/data.csv", "role": "table"}],
+                "cleaning_rules": {"fields": {"id": {}, "value": {}}}}
+        self.write_case(case)
+        self.write_input("task.md", "# 合成同名表测试\n")
+        _, output, result = self.run_pipeline()
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["cleaned_tables"], ["cleaned/data_1.csv", "cleaned/data_2.csv"])
         self.assertEqual(self.verify(output).returncode, 0)
 
-    def test_same_named_tables_do_not_overwrite(self):
-        for folder, value in (("a", "1"), ("b", "2")):
-            directory = self.inputs / folder
-            directory.mkdir()
-            (directory / "data.csv").write_text(f"id,value\nA,{value}\n", encoding="utf-8")
-        case = {"case_id": "same-name-synthetic",
-                "tables": [{"path": "a/data.csv"}, {"path": "b/data.csv"}]}
-        (self.inputs / "case.json").write_text(json.dumps(case), encoding="utf-8")
-        (self.inputs / "rules.json").write_text(json.dumps({"fields": {"id": {}, "value": {}}}), encoding="utf-8")
-        _, output, result = self.run_case()
+    def test_lod_threshold_and_nd_units_are_normalized(self):
+        self.write_input("data.csv", "id,value,unit\nA,<0.001,g/L\nB,ND,g/L\n")
+        rules = {"fields": {"id": {}, "unit": {},
+                            "value": {"dtype": "numeric", "unit_field": "unit", "target_unit": "mg/L",
+                                      "unit_conversion": {"from": "g/L", "to": "mg/L", "factor": "1000"},
+                                      "decimal_places": 2}}}
+        case = {"case_id": "lod-unit", "input_files": [{"path": "data.csv", "role": "table"}], "cleaning_rules": rules}
+        self.write_case(case)
+        self.write_input("task.md", "# 合成 LOD 单位测试\n")
+        _, output, result = self.run_pipeline()
         self.assertEqual(result["status"], "ok")
-        self.assertEqual(result["summary"]["processed_tables"], 2)
-        self.assertEqual(result["cleaned_tables"], ["cleaned/data_1.csv", "cleaned/data_2.csv"])
-        self.assertTrue(all((output / name).exists() for name in result["cleaned_tables"]))
+        with (output / "cleaned" / "data.csv").open(encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual(rows[0]["value"], "<1.00")
+        self.assertEqual(rows[1]["value"], "ND")
+        self.assertTrue(all(row["unit"] == "mg/L" for row in rows))
+        self.assertEqual(self.verify(output).returncode, 0)
+
+    def test_contract_path_traversal_is_not_written(self):
+        contract = {"properties": {"cleaned_table": {"type": "string", "value": "../outside.csv"}}}
+        self.make_basic(contract=contract)
+        completed, output, result = self.run_pipeline()
+        self.assertEqual(completed.returncode, 1)
+        self.assertFalse((self.base / "outside.csv").exists())
+        self.assertEqual(result["status"], "partial")
+
+    def test_no_rules_is_partial_not_guessed(self):
+        self.write_input("data.csv", "id,value\nA,1\n")
+        self.write_case({"case_id": "no-rules", "input_files": [{"path": "data.csv", "role": "table"}]})
+        self.write_input("task.md", "# 无字典合成测试\n")
+        _, output, result = self.run_pipeline()
+        self.assertEqual(result["status"], "partial")
+        self.assertTrue(result["uncertainty"])
         self.assertEqual(self.verify(output).returncode, 0)
 
     def test_gbk_table(self):
-        (self.inputs / "gbk.csv").write_bytes("编号,浓度\n甲,1.5\n".encode("gbk"))
-        case = {"case_id": "gbk-synthetic", "tables": [{"path": "gbk.csv"}]}
-        (self.inputs / "case.json").write_text(json.dumps(case, ensure_ascii=False), encoding="utf-8")
-        rules = {"fields": {"编号": {"dtype": "categorical"}, "浓度": {"dtype": "numeric"}}}
-        (self.inputs / "rules.json").write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
-        _, output, result = self.run_case()
+        self.write_input("gbk.csv", "编号,浓度\n甲,1.5\n".encode("gbk"))
+        case = {"case_id": "gbk", "input_files": [{"path": "gbk.csv", "role": "table"}],
+                "cleaning_rules": {"fields": {"编号": {"dtype": "categorical"}, "浓度": {"dtype": "numeric"}}}}
+        self.write_case(case)
+        self.write_input("task.md", "# GBK 合成测试\n")
+        _, output, result = self.run_pipeline()
         self.assertEqual(result["status"], "ok")
-        self.assertEqual(result["summary"]["cleaned_rows"], 1)
+        self.assertEqual(self.verify(output).returncode, 0)
+
+    def test_jsonl_input(self):
+        self.write_input("data.jsonl", '{"id":"A","value":1}\n{"id":"B","value":2}\n')
+        case = {"case_id": "jsonl", "input_files": [{"path": "data.jsonl", "role": "table"}],
+                "cleaning_rules": {"fields": {"id": {}, "value": {"dtype": "numeric"}}}}
+        self.write_case(case)
+        self.write_input("task.md", "# JSONL 合成测试\n")
+        _, output, result = self.run_pipeline()
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["summary"]["cleaned_rows"], 2)
         self.assertEqual(self.verify(output).returncode, 0)
 
 

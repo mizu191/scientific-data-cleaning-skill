@@ -1,0 +1,29 @@
+{
+  "primary_key": ["sample_id"],
+  "duplicate_policy": "drop",
+  "keep": "most_complete",
+  "fields": {
+    "sample_id": {"dtype": "categorical", "is_key": true},
+    "conc": {
+      "dtype": "numeric",
+      "unit_field": "unit",
+      "target_unit": "μg/mL",
+      "valid_min": 0,
+      "valid_max": 100,
+      "qc_unit": "mg/L",
+      "missing_sentinel": ["-999"]
+    },
+    "unit": {"dtype": "categorical"},
+    "note": {"dtype": "text"}
+  },
+  "unit_conversions": {
+    "mg/L->μg/mL": {"factor": "1", "note": "Synthetic identity: 1 mg/L = 1 μg/mL"}
+  },
+  "workorder": [
+    {"step": 1, "requirement": "修复可逆编码故障", "action": "encoding"},
+    {"step": 2, "requirement": "标记缺失与未检测语义", "action": "missing"},
+    {"step": 3, "requirement": "按字典换算单位并执行QC", "action": "unit"},
+    {"step": 4, "requirement": "按声明主键和完整度去重", "action": "dedupe"},
+    {"step": 5, "requirement": "生成字段级质量报告", "action": "report"}
+  ]
+}

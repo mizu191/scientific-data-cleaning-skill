@@ -1,144 +1,130 @@
 ---
 name: scientific-data-cleaning
-description: 科研表格数据清洗与转录修复。当输入包含数据字典、逐指标单位/QC规则或清洗工单，并要求处理编码/存储故障、缺失值、异常值、重复记录、单位与格式转换、跨表主键对齐或数据质量报告时使用。先读实际文件，再生成字段级规则并运行 scripts/run_case.py；保留原始快照、逐格审计和可复跑证据。绝不插补缺失或无效来源值，绝不从聚合表推断总体统计，绝不静默改数。不用于原始实验数据建模、假设检验、出版级排版或数据库运维。
+description: 科研表格与已发表聚合表转录的自动清洗、契约化交付和逐格核验。当输入含数据字典、逐指标单位/QC规则、清洗工单，或要求处理编码/存储故障、缺失值、异常值、真实主键重复、格式与单位转换、跨表对齐、质量报告时使用。优先直接运行 scripts/autopilot.py，自动发现 input_files、编译规则并按 output_contract（含 value 文件路径）交付。绝不插补缺失或无效来源值，绝不从聚合表推断总体统计，绝不静默改数或删行。不用于原始实验建模、假设检验、出版排版或数据库运维。
 ---
 
 # 科研数据清洗与处理
 
-## 1. 适用边界
+## 1. 目标与边界
 
-适用于 CSV/TSV/TXT 科研表格、论文聚合表转录及其多表对齐，目标是交付可复核、可复跑的清洗结果。附近但不属于本技能的任务：统计建模、由原始观测推断总体参数、图表美化、实验设计、论文写作。
+把 CSV/TSV/TXT/JSON/JSONL 科研表格及其字典、QC 规则和工单，转换为可复核、可复跑的清洗产物。重点不是支持格式的数量，而是字段依据、数据口径和产物契约均可机械核验。
+
+本技能不用于原始实验数据建模、总体统计推断、假设检验、图表美化、数据库运维或论文写作。附近但不触发的情况：用户只要求统计分析且没有表格清洗或转录修复任务。
 
 ## 2. 不可违反的规则
 
-1. **先读实际输入。** 完整读取 `case.json`、任务说明、数据字典、逐指标单位/QC 规则、清洗工单和实际表格；不得凭列名或领域标签猜语义。
-2. **不插补。** 缺失、无效或无法恢复的来源值只标记和说明，不用均值、中位数、0、前向填充或跨表搬运伪造。
-3. **不推断总体。** 聚合表转录修复不生成新的总体均值、标准差、置信区间、p 值或假设检验结论。
-4. **区分语义。** `未检测`、`低于检出限`、录入缺失和真值 0 分别记录；`ND` 不是普通空值，`<0.1` 不改成 0。
-5. **不静默改动。** 每处改动都记录 `原始值 → 新值 → 规则 → 依据`；原始文件只读，先做逐字节快照与 SHA-256。
-6. **不擅自删行。** 主键、近似重复归并方式和保留优先级必须来自字典/工单；相似行可能属于不同批次。
-7. **报告可复算。** 缺失、异常、重复、转换和未改动计数必须能从清洗表与逐格审计重新计算；交付前运行独立自检。
+1. **读取实际证据。** 读取 `/input/case.json`、实际 `task.md`、字典、QC 规则和工单；不得根据列名、文件名或领域标签猜字段语义。
+2. **不插补。** 缺失、无效、无法恢复的来源值只标记并说明，不用均值、中位数、0、前向填充或跨表搬运替代。
+3. **不推断总体。** 聚合表转录修复不生成新的总体均值、标准差、置信区间、p 值或假设检验。
+4. **区分特殊值。** `ND`/未检测、`<LOD`/低于检出限、录入缺失和真值 0 分别记录；`<` 必须保留。
+5. **不静默改动。** 原始文件只读并保存字节快照；每处修改形成连续变更链 `快照原值 → 中间值 → 最终值 → 规则 → 来源`。
+6. **不擅自删行。** 真实主键来自字典/工单；`duplicate_policy` 默认 `report`，只有显式 `drop` 才允许删除。
+7. **不猜测未知项。** 未声明单位、不可解析值、缺失键、跨表冲突、未覆盖字段和未映射契约均保留为 `partial`，不得伪造完成状态。
+8. **交付前独立复核。** 报告数字、清洗值、审计原值、变更链和契约文件必须一致；不能只修改报告数字使其“通过”。
 
-## 3. 最短可靠执行路径
+## 3. 首选执行方式：零配置自动流水线
 
-平台运行目录：技能在 `/skills/weekly-skill`，输入在 `/input`，工作目录 `/app/work`，最终产物 `/app/output`。其他环境用实际路径替换。
+平台路径：技能 `/skills/weekly-skill`，输入 `/input`，工作目录 `/app/work`，最终产物 `/app/output`。其他环境替换为实际路径。
 
-### 3.1 读取并登记输入
-
-读取 `/input/case.json` 和任务说明，提取 `case_id`、`output_contract`、表格及字典路径。列出真实材料，不假设存在 `quality-gold.md` 或预提取答案。优先在 `/app/work/rules.json` 写全字段规则；没有机读规则时，流水线只能给出部分结果。
-
-### 3.2 将字典和工单写成字段级规则
-
-规则 schema 详见 `references/protocol.md`，可直接从 `config/rules.example.json` 复制结构。最少填写：
-
-```json
-{
-  "primary_key": ["sample_id"],
-  "duplicate_policy": "report",
-  "keep": "most_complete",
-  "fields": {
-    "sample_id": {"dtype": "categorical", "is_key": true},
-    "conc": {
-      "dtype": "numeric", "unit_field": "unit", "target_unit": "μg/mL",
-      "valid_min": 0, "valid_max": 100, "qc_unit": "mg/L",
-      "missing_sentinel": ["-999"]
-    },
-    "unit": {"dtype": "categorical"}
-  },
-  "unit_conversions": {"mg/L->μg/mL": {"factor": "1"}},
-  "workorder": [{"step": 1, "requirement": "按字典处理", "action": "report"}]
-}
-```
-
-- `duplicate_policy` 默认 `report`，只分组不删除；只有工单明确允许时才用 `drop`。
-- 换算因子只能来自字典/工单。`qc_unit` 表示 QC 上下限的量纲；省略时上下限按清洗后单位解释。
-- 每个字段都应有规则。未覆盖字段会在结果中明确标为未覆盖，不会按列名自动套用策略。
-
-### 3.3 执行确定性流水线
+### 第一步：直接运行，不先手写清洗脚本
 
 ```bash
-python /skills/weekly-skill/scripts/run_case.py \
+python /skills/weekly-skill/scripts/autopilot.py \
   --case /input/case.json \
-  --task /input/task.md \
   --input-dir /input \
-  --rules /app/work/rules.json \
   --work /app/work \
   --output /app/output
 ```
 
-脚本会先写入诚实的 `partial` 检查点，再逐表执行：快照与解码、结构修复、字段解析、缺失标记、QC 标记、显式单位换算、主键重复识别、按授权去重、跨表核对、报告与契约输出。不得用预制答案代替实际运行。
+`task.md` 会按输入目录、案例目录、当前目录和 `/app/task.md` 顺序发现，也可用 `--task` 显式指定。脚本在开始时写入诚实的 `partial` 检查点，随后自动完成：
 
-### 3.4 处理未决项并复跑
+- 发现 `input_files[]`、`tables/inputs/materials` 等输入引用，区分数据表与字典；`mg/L` 等单位不会被误判为路径；
+- 编译 JSON/YAML 字典、字段列表及结构化 Markdown 字典，合并逐表覆盖和显式单位/QC 规则；
+- 解析 `output_contract` 的字段 schema、产物列表及 `value` 文件路径，生成 `preflight.json`；
+- 快照、编码修复、字段解析、缺失与 QC 标记、单位换算、主键重复处理、跨表核对、审计和报告；
+- 生成契约指定产物、默认证据包、产物哈希清单，并调用独立验证器。
 
-检查 `result.json` 的 `status`、`uncertainty`、`unresolved` 和 `workorder_checklist.json`：
+核心流水线只依赖 Python 标准库。读取 YAML 时需要环境已有 PyYAML；只有显式请求图表时才使用 matplotlib。
 
-- 修正可证据化的规则遗漏后重跑；
-- 未声明单位、无法解析值、主键缺失、跨表冲突等保留为 `partial`，不得猜测；
-- 若有 `output_contract`，结果必须保留其全部原字段名并附 `case_id`。无法由证据确定的字段写 `null` 并说明，不编造。
+### 第二步：检查规则覆盖与未决项
 
-### 3.5 独立自检
+至少读取：
+
+- `result.json` 的 `status`、`summary`、`uncertainty`、`unresolved`；
+- `preflight.json` 的输入清单、契约字段与产物规划；
+- `rule_evidence.json` 的字段规则来源；
+- `contract_validation.json` 的字段类型、映射和文件存在性；
+- `verification.json` 的失败项。
+
+只有字典无法自动编译或映射错误时，才依据实际证据写 `/app/work/rules.override.json`，然后复跑：
+
+```bash
+python /skills/weekly-skill/scripts/autopilot.py \
+  --case /input/case.json --input-dir /input \
+  --rules /app/work/rules.override.json \
+  --work /app/work --output /app/output
+```
+
+覆盖规则只修正有证据的字段，不得为了消除 `partial` 而猜单位、主键、缺失哨兵或契约内容。规则结构见 `references/protocol.md` 与 `config/rules.example.json`。
+
+### 第三步：独立复核
 
 ```bash
 python /skills/weekly-skill/scripts/verify_report.py --output /app/output
 ```
 
-自检重新读取原始快照、逐格审计和清洗表，验证原值、终值、各字段计数、重复组、跨表冲突、契约字段及不插补约束。失败项必须修正或明确保留为部分完成；不得只修改报告数字。
+验证器独立重读快照、变更记录、逐格审计、清洗表、报告、契约与哈希清单。自动入口和独立命令均须成功；若验证失败，修复数据或代码后完整复跑，不得改状态掩盖。
 
-## 4. 五类处理的判定口径
+退出码：自动入口 `0` 表示机械复核通过（科学状态可为 `ok` 或 `partial`），`1` 表示复核失败，`2` 表示没有可处理的非空表或运行失败。独立验证器 `0` 表示全部适用检查通过。
+
+## 4. 五类处理的统一口径
 
 ### 缺失值
 
-字段级 `missing_sentinel` 优先；通用空值/NA 只标缺失。`-999` 只有字典声明时才作为哨兵。清洗表中录入缺失为空字符串，语义与原始值保留在 `audit/*.cell_audit.csv`；未检测和低于检出限保留原标记。
+字段级 `missing_sentinel` 优先；`-999` 只有字典声明时才作为缺失。录入缺失在清洗表中写空字符串，原值与状态保留在逐格审计。`ND` 和 `<LOD` 不改写为 0，不计作普通缺失。
 
 ### 异常值
 
-字典/QC 物理上下限优先，默认 `flag_keep`，不自动剔除或盖帽。无依据时不自行套用 3σ；任务明确要求分布诊断时，记录方法、阈值、字段和理由。无法区分真实高值与录入错误时保留原值并标不确定。
+字典/QC 上下限优先，默认 `flag_keep`，不自动剔除或盖帽。QC 上下限的单位通过 `qc_unit` 显式声明并同步换算。无法区分类真实高值与录入错误时保留原值并标记，不自行套用总体假设。
 
 ### 重复记录
 
-只按声明的真实主键比较；比较键可做空格、大小写归一，但输出中的原键不因此改写。默认报告重复组。授权删除时支持 `first` 或 `most_complete`，被删行、保留依据和组号全部落盘。
+按声明的单个或复合真实主键比较。比较键使用 Unicode 兼容归一、大小写与连续空白归一，输出中的原键不因此改写。支持 `first`、`last`、`most_complete` 和显式时间字段驱动的 `latest`；被删行、保留依据和行映射全部落盘。
 
 ### 格式与单位
 
-支持严格 UTF-8/GB18030 检测、可逆 mojibake 修复、引号感知分隔符解析、Decimal 数值、ISO 日期时间、显式分类映射和单位映射。精度不因二进制浮点或静默四舍五入丢失；`decimal_places` 只有显式声明才启用。
+支持严格 UTF-8/GB18030 检测、可逆 mojibake 修复、引号感知分隔符、JSON/JSONL 记录、Decimal 数值、ISO 日期时间、显式分类映射、单位换算和声明精度。ND 的单位也可归一；`<LOD` 只在因子明确时换算阈值并保留 `<`。未知因子不猜测。
 
 ### 数据质量报告
 
-`quality_report.json/.md` 由最终审计生成，包含字段级缺失率、异常数、重复组、转换数、未改动数、未解析值、全列缺失和未解决项。报告与结果不一致时，以原始快照和审计为准排查，不能改数字凑一致。
+`quality_report.json/.md` 从最终逐格审计生成，包含字段级缺失率、异常数、重复组、转换数、未改动数、未解析值、全列缺失和未解决项。汇总与字段计数必须能独立重算。
 
-## 5. 跨表对齐
+## 5. 跨表、图表与统计边界
 
-只有两张以上表格声明同一真实主键时才对齐。同一实体同一指标先按各自规则换算到目标单位，再核对：一致则记录；不一致写入 `cross_table_alignment.json` 的 `conflicts`，列出各方值，不取均值、不互相填充。不同字段不因跨表存在而自动推导。
+只有两张以上表格声明同一真实主键时才对齐。同一实体的共享字段先按各自规则处理，再比较：数值按 Decimal 相等性核对，因此 `1.5` 与 `1.50` 不产生伪冲突；不一致列出表名、行号和值，不平均、不互相填充。
 
-## 6. 统计假设与图表选择记录
+图表只有工单或契约明确给出表、x/y 字段时才生成，且仅使用清洗后保留值；不进行未声明的聚合或总体推断。统计假设与图表选择记录写入 `analysis_plan.json`。未请求图表时明确记为 `not_requested`。
 
-默认 `statistical_assumptions.population_inference = not_performed`，原因是聚合表转录修复。工单若要求图表或图形选择，只使用清洗后的已发表值，记录分析目的、字段类型、聚合口径和选择理由；不得把清洗差异解释为原始实验现象。流水线不自动生成统计图或检验结果。
+## 6. 默认产物与状态
 
-## 7. 输出与状态
+`/app/output` 至少包含：
 
-`/app/output` 至少包括：
+- `result.json`：实际 `case_id`、全部原契约字段、状态、主结果、来源与未决项；
+- `cleaned/`、`quality_report.json/.md`、`rules.json`、`rule_evidence.json`；
+- `audit/`、`snapshots/`、`change_records.jsonl`、`issues.jsonl`、`duplicates.json`；
+- `cross_table_alignment.json`、`workorder_checklist.json`、`analysis_plan.json`；
+- `preflight.json`、`contract_validation.json`、`artifact_manifest.json`；
+- `logs/`、`code/`、`reproduce.txt`、`verification.json`；
+- 契约指定的其他文件名或目录。
 
-- `result.json`：`case_id`、契约字段、状态、主结果、来源、未决项；
-- `cleaned/*.csv`：清洗表，保留字段顺序；
-- `quality_report.json`、`quality_report.md`：字段级报告；
-- `audit/*.cell_audit.csv`、`audit/*.row_map.csv`：逐格原值/终值与行映射；
-- `rules.json`、`change_records.jsonl`、`issues.jsonl`、`duplicates.json`；
-- `cross_table_alignment.json`、`workorder_checklist.json`；
-- `snapshots/`、`logs/run.log`、`logs/run.json`、`code/`、`reproduce.txt`、`contract_validation.json`；代码副本、依赖版本与确定性运行记录随结果保存；
-- 自检后生成 `verification.json`。
+`ok` 表示规则覆盖、契约和工单均完成且无未决项；`partial` 表示已保存可用产物但有明确限制；`failed` 表示没有可处理的非空表或运行失败。状态不得为观感而手工改写。
 
-`ok` 表示规则覆盖和工单均完成且无未决项；`partial` 表示已保存可用产物但存在明确限制；`failed` 表示没有可处理的非空表。状态不得为提高观感而改写。
+## 7. 合成示例与测试
 
-## 8. 异常与预算
-
-空表、全列缺失、乱码无法验证、单位不明、主键冲突、文件损坏、依赖或权限不足均要明确报告。先保存快照和检查点，再完善规则；优先一次读全材料、一次运行主流程，把剩余时间用于未决项与自检。重复运行使用相同规则和确定性排序，科学产物应逐字节一致。
-
-## 9. 示例与本地验证
-
-`examples/example.md` 提供合成输入、调用方式和示意输出；`config/rules.example.json` 是可复制的规则模板。运行本技能的合成测试：
+`examples/minimal/` 使用 `input_files[]` 和多个 `output_contract.value` 自定义路径，全部数据均为合成。调用说明见 `examples/example.md`。本地测试：
 
 ```bash
 python -m unittest discover -s /skills/weekly-skill/tests -p "test_*.py" -v
 ```
 
-测试不包含正式案例、隐藏答案或预生成正式结果。
+测试覆盖契约、规则编译、单表/跨表/JSON 图表案例、重复运行、保存代码复跑、故障与篡改；不包含正式案例、隐藏答案或预生成官方结果。

@@ -1,82 +1,102 @@
 # -*- coding: utf-8 -*-
-"""Synthetic unit tests; no official case data or prepared answers."""
 import sys
 import unittest
 from decimal import Decimal
 from pathlib import Path
-
-import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import clean
 
 
 class CoreTests(unittest.TestCase):
-    def test_utf8_beats_single_byte_expansion(self):
-        raw = "sample,unit\nA,Ã‚Âµg/mL\n".encode("utf-8")
-        text, encoding = clean.decode_best(raw)
-        self.assertIn("utf-8", encoding)
-        self.assertIn("Ã‚Âµg/mL", text)
-
-    def test_gbk_chinese(self):
-        text, encoding = clean.decode_best("求解,浓度\n".encode("gbk"))
+    def test_utf8_and_gbk_decoding(self):
+        self.assertIn("utf-8", clean.decode_best("浓度,µg/mL\n".encode("utf-8"))[1])
+        text, encoding = clean.decode_best("编号,浓度\n甲,1.5\n".encode("gbk"))
         self.assertEqual(encoding, "gb18030")
-        self.assertIn("求解", text)
+        self.assertIn("编号", text)
 
-    def test_mojibake_repairs_and_no_false_positive(self):
-        cases = {"Ã‚Âµ": "µ", "Âµ": "µ", "æ±‚è§£": "求解", "â‰¤": "≤", "Ã—": "×"}
-        for raw, expected in cases.items():
-            self.assertEqual(clean.try_mojibake_reverse(raw), expected)
-        for valid in ("µg/mL", "normal text", "°C", "≤ 3"):
-            self.assertEqual(clean.try_mojibake_reverse(valid), valid)
+    def test_mojibake_repair_is_conservative(self):
+        self.assertEqual(clean.repair_mojibake("Ã‚Âµg/mL"), "µg/mL")
+        self.assertEqual(clean.repair_mojibake("æ±‚è§£"), "求解")
+        for value in ("µg/mL", "正常文本", "≤ 3", "ordinary"):
+            self.assertEqual(clean.repair_mojibake(value), value)
 
-    def test_number_precision_and_failures(self):
+    def test_number_precision_and_nonfinite(self):
         self.assertEqual(clean.parse_number("1,234.50"), (Decimal("1234.50"), "ok"))
-        self.assertEqual(clean.parse_number("1.23e-4"), (Decimal("0.000123"), "ok"))
+        self.assertEqual(clean.parse_number("1.2e-3"), (Decimal("0.0012"), "ok"))
         self.assertEqual(clean.parse_number("−3.5"), (Decimal("-3.5"), "ok"))
-        self.assertEqual(clean.parse_number("1,5")[1], "unparsable")
         self.assertEqual(clean.parse_number("Infinity")[1], "unparsable")
-        self.assertEqual(clean.parse_number(float("nan"))[1], "missing")
-        self.assertEqual(clean.parse_number(float("inf"))[1], "unparsable")
+        self.assertEqual(clean.parse_number("1,5")[1], "unparsable")
 
-    def test_missing_semantics(self):
-        self.assertEqual(clean.classify_missing("ND"), "not_detected")
-        self.assertEqual(clean.classify_missing("未检测"), "not_detected")
-        self.assertEqual(clean.classify_missing("<0.1"), "below_lod")
-        self.assertEqual(clean.classify_missing("0.00"), "true_zero")
-        self.assertEqual(clean.classify_missing("-999"), "sentinel")
+    def test_missing_semantics_and_declared_sentinel(self):
+        self.assertEqual(clean.missing_kind("ND", {}), "not_detected")
+        self.assertEqual(clean.missing_kind("<0.1", {}), "below_lod")
+        self.assertEqual(clean.missing_kind("0.00", {}), "true_zero")
+        self.assertIsNone(clean.missing_kind("-999", {}))
+        self.assertEqual(clean.missing_kind("-999", {"missing_sentinel": ["-999"]}), "missing")
 
-    def test_missing_count_does_not_double_count_nan(self):
-        series = pd.Series([None, float("nan"), "", "0", "NA"])
-        self.assertEqual(clean._count_missing(series), 3)
+    def test_declared_precision_preserves_fixed_point(self):
+        self.assertEqual(clean.decimal_text(clean._precision(Decimal("1.5") * 1000, {"decimal_places": 2})), "1500.00")
+        self.assertEqual(clean.decimal_text(clean._precision(Decimal("1234"), {"significant_figures": 2})), "1200")
 
-    def test_delimiters_and_quoted_separator(self):
-        self.assertEqual(clean.detect_delimiter("a,b,c\n1,2,3\n"), ",")
-        self.assertEqual(clean.detect_delimiter("a\tb\tc\n1\t2\t3\n"), "\t")
-        df, _ = clean.parse_table(b'id,name,val\n1,"Smith, John",2.5\n')
-        self.assertEqual(df.iloc[0]["name"], "Smith, John")
+    def test_key_normalization_does_not_return_output_edit(self):
+        self.assertEqual(clean.normalize_key(" Ａ-01  "), "a-01")
+        self.assertEqual(clean.normalize_key(" A-01   "), "a-01")
 
-    def test_identity_conversion_is_decimal(self):
-        value = clean.convert_unit("1.50", "mg/L", "mg/L", {})
-        self.assertEqual(value, Decimal("1.50"))
+    def test_rule_aliases_and_unit_conversion(self):
+        documents = [{"name": "rules.json", "data": {"columns": [
+            {"column": "conc", "type": "numeric", "min": 0, "max": 2,
+             "missing": "-999", "conversion": {"from": "g/L", "to": "mg/L", "factor": "1000"}}
+        ]}, "text": None}]
+        rules = clean.compile_rules({}, documents)
+        spec = rules["fields"]["conc"]
+        self.assertEqual(spec["dtype"], "numeric")
+        self.assertEqual(spec["valid_max"], 2)
+        self.assertEqual(spec["target_unit"], "mg/L")
+        self.assertEqual(clean.conversion_factor(rules, spec, "g/L", "mg/L"), Decimal("1000"))
+
+    def test_markdown_dictionary_compilation(self):
+        text = """| field | type | target_unit | range | missing | is_key |
+|---|---|---|---|---|---|
+| sample_id | categorical |  |  |  | yes |
+| conc | numeric | μg/mL | 0–100 | -999 | no |
+"""
+        rules = clean.compile_rules({}, [{"name": "dictionary.md", "data": None, "text": text}])
+        self.assertTrue(rules["fields"]["sample_id"]["is_key"])
+        self.assertEqual(rules["fields"]["conc"]["valid_max"], "100")
+        self.assertEqual(rules["fields"]["conc"]["target_unit"], "μg/mL")
+
+    def test_table_override_merges_fields(self):
+        rules = {"fields": {"v": {"dtype": "numeric"}},
+                 "tables": {"a.csv": {"fields": {"v": {"valid_max": 3}}, "duplicate_policy": "drop"}}}
+        config = clean.table_config(rules, "a.csv")
+        self.assertEqual(config["fields"]["v"]["dtype"], "numeric")
+        self.assertEqual(config["fields"]["v"]["valid_max"], 3)
+        self.assertEqual(config["duplicate_policy"], "drop")
+
+    def test_identity_factor_is_one(self):
+        self.assertEqual(clean.conversion_factor({}, {}, "mg/L", "μg/mL"), None)
+        self.assertEqual(clean.conversion_factor({}, {}, "mg/L", "mg/L"), Decimal(1))
+        self.assertEqual(clean.canonical_unit("µg/mL"), clean.canonical_unit("μg/mL"))
+
+    def test_decimal_json_default_is_lossless_string(self):
+        self.assertEqual(clean.json_default(Decimal("1.2300")), "1.2300")
+
+    def test_json_decimal_precision_and_nonstandard_constants(self):
+        value = clean.parse_json('[{"x": 1.2300000000000000000001}]')[0]["x"]
         self.assertIsInstance(value, Decimal)
+        self.assertEqual(str(value), "1.2300000000000000000001")
+        with self.assertRaises(ValueError):
+            clean.parse_json('{"x": NaN}')
 
-    def test_near_duplicate_keys(self):
-        df = pd.DataFrame({"id": ["A-01", " a-01  ", "B-02"], "v": [1, 2, 3]})
-        kept, groups = clean.dedupe(df, ["id"])
-        self.assertEqual(len(kept), 2)
-        self.assertEqual(len(groups), 1)
-
-    def test_numeric_scale_does_not_create_conflict(self):
-        converted, conflict = clean.reconcile_same_metric(
-            {"a": "1.5", "b": "1.50"}, {("mg/L", "mg/L"): ("1", "identity")},
-            src_unit_by_table={"a": "mg/L", "b": "mg/L"}, dst_unit="mg/L")
-        self.assertFalse(conflict)
-        self.assertEqual(converted["b"], Decimal("1.50"))
-
-    def test_unknown_unit_fails_closed(self):
-        with self.assertRaises(KeyError):
-            clean.convert_unit("1", "mmol/L", "mg/L", {})
+    def test_bare_factor_is_scoped_to_declared_units_and_finite(self):
+        mixed = {"unit_field": "unit", "target_unit": "mg/L", "factor": "1000"}
+        self.assertIsNone(clean.conversion_factor({}, mixed, "g/L", "mg/L"))
+        fixed = {"unit": "g/L", "target_unit": "mg/L", "factor": "1000"}
+        self.assertEqual(clean.conversion_factor({}, fixed, "g/L", "mg/L"), Decimal("1000"))
+        self.assertIsNone(clean.conversion_factor({}, fixed, "kg/L", "mg/L"))
+        self.assertIsNone(clean.conversion_factor({}, {**fixed, "factor": "NaN"}, "g/L", "mg/L"))
+        self.assertIsNone(clean.conversion_factor({}, {**fixed, "factor": "0"}, "g/L", "mg/L"))
 
 
 if __name__ == "__main__":

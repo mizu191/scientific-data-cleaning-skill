@@ -1,5 +1,4 @@
-# 与 rules.example.json 等价的 YAML 模板；仅在环境已有 PyYAML 时使用。
-# 合成示例，不是正式案例规则。
+# 与 rules.example.json 等价的合成模板；正式案例须按实际字典修改。
 primary_key: [sample_id]
 duplicate_policy: drop
 keep: most_complete
