@@ -288,6 +288,10 @@ def _catalog(context):
         "verification": "verification.json", "code": "code/autopilot.py",
         "statistical_assumptions": context["analysis_plan"]["statistical_assumptions"],
         "chart_choice": context["analysis_plan"]["chart_choice"],
+        "inference_policy": context["analysis_plan"]["inference_policy"],
+        "assumptions": context["assumptions"],
+        "database": context.get("database") or {},
+        "quality_overview": context.get("quality_overview", {}),
     }
 
 
@@ -374,6 +378,56 @@ def write_code_and_reproduce(output: Path, work: Path, args, case_path: Path, ta
         "# Reproduce from the saved code; relocate input paths only when needed\n" +
         shlex.join(command) + "\n" + shlex.join(verify) + "\n", encoding="utf-8",
     )
+
+
+SQL_TYPES = {"numeric": "NUMERIC", "number": "NUMERIC", "integer": "NUMERIC", "int": "NUMERIC",
+             "float": "NUMERIC", "decimal": "NUMERIC", "date": "TEXT", "datetime": "TEXT"}
+
+
+def write_database_artifacts(results, output: Path):
+    """Field catalog, DDL and a SQLite copy derived from the cleaned tables.
+
+    The cleaned CSV files remain authoritative; NUMERIC affinity lets SQLite
+    store lossless numbers while preserving text such as ND or <0.1 as text.
+    """
+    import sqlite3
+    catalog, schema = [], ["-- Derived from cleaned tables; cleaned CSV files remain the authoritative result."]
+    connection = sqlite3.connect(output / "cleaned.sqlite")
+    try:
+        connection.execute('DROP TABLE IF EXISTS "tables"')
+        connection.execute('CREATE TABLE "tables" (name TEXT PRIMARY KEY, source_path TEXT, snapshot TEXT, sha256 TEXT, rows_clean INTEGER)')
+        for result in results:
+            report = result["report"]
+            table_name = Path(report["cleaned_table"]).stem
+            connection.execute('DROP TABLE IF EXISTS "' + table_name + '"')
+            columns = []
+            for column in result["headers"]:
+                spec = result["config"].get("fields", {}).get(column, {})
+                dtype = str(spec.get("dtype", "text")).casefold()
+                sql_type = SQL_TYPES.get(dtype, "TEXT")
+                columns.append(f'"{column}" {sql_type}')
+                catalog.append({
+                    "table": table_name, "column": column, "logical_type": dtype, "sql_type": sql_type,
+                    "unit": spec.get("target_unit") or spec.get("unit"), "is_key": column in result["keys"],
+                    "rule_sources": spec.get("_sources", []), "inferred": bool(spec.get("_inferred")),
+                })
+            schema.append(f'CREATE TABLE "{table_name}" (' + ", ".join(columns) + ");")
+            connection.execute('CREATE TABLE "' + table_name + '" (' + ", ".join(columns) + ")")
+            placeholders = ", ".join("?" for _ in result["headers"])
+            connection.executemany(
+                f'INSERT INTO "{table_name}" VALUES ({placeholders})',
+                [[result["rows"][index][column] for column in result["headers"]] for index in sorted(result["retained"])],
+            )
+            connection.execute('INSERT INTO "tables" VALUES (?, ?, ?, ?, ?)',
+                               (table_name, report["source_path"], report["snapshot"], report["sha256"], report["rows_clean"]))
+        connection.commit()
+    finally:
+        connection.close()
+    (output / "schema.sql").write_text("\n".join(schema) + "\n", encoding="utf-8")
+    clean.write_csv(output / "field_catalog.csv", list(catalog[0]) if catalog else ["table", "column"],
+                    [[clean.cell_text(item.get(key, "")) if not isinstance(item.get(key), list) else ";".join(item[key])
+                      for key in (catalog[0] if catalog else {"table": "", "column": ""})] for item in catalog])
+    return {"sqlite": "cleaned.sqlite", "schema": "schema.sql", "field_catalog": "field_catalog.csv", "tables": len(results)}
 
 
 def write_artifact_manifest(output: Path, plan, artifact_values, case_id: str):
@@ -470,6 +524,16 @@ def run(args):
             chart_records, chart_unresolved = charts.generate_charts(chart_configs, results, output)
             unresolved.extend(chart_unresolved)
     clean.write_json(output / "chart_records.json", chart_records)
+    # A workorder step that asks for a chart selects charts from the cleaned
+    # table structure; the rationale is recorded with every generated chart.
+    if not any(item.get("status") == "generated" for item in chart_records) and charts.workorder_requests_chart(rules):
+        inferred_configs = charts.infer_chart_configs(rules, results)
+        if inferred_configs:
+            chart_records, chart_unresolved = charts.generate_charts(inferred_configs, results, output)
+            unresolved.extend(chart_unresolved)
+            clean.write_json(output / "chart_records.json", chart_records)
+    assumptions = [item for result in results for item in result["assumptions"]]
+    database = write_database_artifacts(results, output) if results else None
     checklist = clean.evaluate_workorder(rules, results, unresolved, chart_records)
     for step in checklist:
         if step["status"] != "done":
@@ -483,6 +547,11 @@ def run(args):
     alignment = {"alignments": alignments, "conflicts": conflicts, "note": "Conflicts are flagged, never averaged or imputed."}
     rules_bundle = {"pipeline_version": PIPELINE_VERSION, "rules": rules}
     analysis_plan = {
+        "inference_policy": {
+            "policy": "evidence_based_with_recorded_assumptions",
+            "rule": "Execute every transformation that has evidence (dictionary, workorder, dimensional analysis, value-derived dtype) and record it under assumptions; leave partial only what no evidence supports.",
+            "recorded_assumptions": len(assumptions),
+        },
         "statistical_assumptions": {
             "population_inference": "not_performed",
             "reason": "Aggregate transcription cleaning only; no population estimates or hypothesis tests.",
@@ -523,7 +592,7 @@ def run(args):
         "rules_bundle": rules_bundle, "changes": changes, "issues": issues,
         "duplicates": duplicates, "alignment": alignment, "checklist": checklist,
         "sources": sources, "unresolved": unresolved, "chart_records": chart_records,
-        "analysis_plan": analysis_plan,
+        "analysis_plan": analysis_plan, "assumptions": assumptions, "database": database,
     }
     artifact_values, artifact_unresolved = materialize_artifacts(plan, results, output, context)
     unresolved.extend(artifact_unresolved)
@@ -553,6 +622,11 @@ def run(args):
     result["status"] = status
     result["unresolved"] = unresolved
     result["uncertainty"] = [item.get("reason", json.dumps(item, ensure_ascii=False)) for item in unresolved]
+    quality["assumptions"] = assumptions
+    overview = charts.quality_overview(quality, output)
+    clean.write_json(output / "quality_overview.json", overview)
+    context["quality_overview"] = overview
+    result["quality_overview"] = overview
     run_record["status"] = status
     # Finalize status-dependent artifacts only after all contract mappings and
     # type checks have contributed their limitations.

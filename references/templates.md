@@ -177,8 +177,12 @@
 
 ## 6. 状态与未决项
 
-- `ok`：字段规则覆盖、契约映射、图表请求和工单均完成，无未决项。
-- `partial`：存在未声明单位、非法数值、未授权重复、跨表冲突、未覆盖字段、未知契约、无法生成的产物或未完成工单。
+- `ok`：字段规则覆盖（含已记录的类型推断）、契约映射、图表请求和工单均完成，无未决项。
+- `partial`：存在无法换算的单位、非法数值、未授权重复、跨表冲突、未知契约、无法生成的产物或未完成工单。字典未描述的列、量纲分析可解的单位对、工单授权的去重和数值哨兵不再构成未决项，而是记录在 `assumptions` 中。
 - `failed`：没有任何可处理的非空表，或运行/权限/依赖失败。
 
-`unresolved` 每项至少包含 `reason`，并尽可能给出表、行、字段、原值、规则来源和限制；`uncertainty` 是这些原因的可读列表。
+`unresolved` 每项至少包含 `reason`，并尽可能给出表、行、字段、原值、规则来源和限制；`uncertainty` 是这些原因的可读列表。`assumptions` 每项包含 `table`、`field`（适用时）、`kind`（`inferred_dtype`、`inferred_missing_sentinel`、`inferred_duplicate_policy`、`builtin_unit_factor`）、`value` 和 `evidence`。
+
+## 7. 数据库产物
+
+`field_catalog.csv` 列：`table, column, logical_type, sql_type, unit, is_key, rule_sources, inferred`。`schema.sql` 为每张清洗表给出 `CREATE TABLE`；`cleaned.sqlite` 含相同表及 `tables` 元数据表（来源路径、快照、SHA-256、清洗行数）。数值列使用 SQLite `NUMERIC` 亲和性，可无损存储的数字存为数值，`ND`、`<0.1` 等保持文本。

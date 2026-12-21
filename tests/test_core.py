@@ -75,9 +75,31 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(config["duplicate_policy"], "drop")
 
     def test_identity_factor_is_one(self):
-        self.assertEqual(clean.conversion_factor({}, {}, "mg/L", "μg/mL"), None)
+        self.assertIsNone(clean.conversion_factor({}, {}, "mmol/L", "mg/L"))
         self.assertEqual(clean.conversion_factor({}, {}, "mg/L", "mg/L"), Decimal(1))
         self.assertEqual(clean.canonical_unit("µg/mL"), clean.canonical_unit("μg/mL"))
+
+    def test_builtin_dimensional_analysis_units(self):
+        cases = {("mg/L", "μg/mL"): "1", ("g/L", "mg/L"): "1000", ("μg/mL", "mg/L"): "1",
+                 ("mg/dL", "mg/L"): "10", ("kg", "g"): "1000", ("mL", "L"): "0.001", ("nmol/L", "μmol/L"): "0.001"}
+        for (source, target), expected in cases.items():
+            with self.subTest(source=source, target=target):
+                factor, note = clean.conversion_factor({}, {}, source, target, with_note=True)
+                self.assertEqual(factor, Decimal(expected))
+                self.assertTrue(note.startswith("builtin dimensional analysis"))
+        for source, target in (("mmol/L", "mg/L"), ("mg", "L"), ("kg/m2", "kg/m3"), ("mg/L", "mg")):
+            with self.subTest(source=source, target=target):
+                self.assertIsNone(clean.conversion_factor({}, {}, source, target))
+
+    def test_fullwidth_digits_and_utf16_bom(self):
+        self.assertEqual(clean.parse_number("１２３．５"), (Decimal("123.5"), "ok"))
+        self.assertEqual(clean.parse_number("–3.5"), (Decimal("-3.5"), "ok"))
+        text, encoding = clean.decode_best("编号,浓度\n".encode("utf-16"))
+        self.assertEqual(encoding, "utf-16")
+        self.assertIn("编号", text)
+        self.assertEqual(clean.infer_dtype(["2024/01/02", "2024.03.04", "20240506"]), "datetime")
+        self.assertEqual(clean.infer_dtype(["1.5", "ND", "<0.1", "2"]), "numeric")
+        self.assertEqual(clean.infer_dtype(["ctrl", "treat", "ctrl"]), "text")
 
     def test_decimal_json_default_is_lossless_string(self):
         self.assertEqual(clean.json_default(Decimal("1.2300")), "1.2300")
@@ -91,12 +113,16 @@ class CoreTests(unittest.TestCase):
 
     def test_bare_factor_is_scoped_to_declared_units_and_finite(self):
         mixed = {"unit_field": "unit", "target_unit": "mg/L", "factor": "1000"}
-        self.assertIsNone(clean.conversion_factor({}, mixed, "g/L", "mg/L"))
+        self.assertTrue(clean.conversion_factor({}, mixed, "g/L", "mg/L", with_note=True)[1].startswith("builtin"))
         fixed = {"unit": "g/L", "target_unit": "mg/L", "factor": "1000"}
         self.assertEqual(clean.conversion_factor({}, fixed, "g/L", "mg/L"), Decimal("1000"))
-        self.assertIsNone(clean.conversion_factor({}, fixed, "kg/L", "mg/L"))
-        self.assertIsNone(clean.conversion_factor({}, {**fixed, "factor": "NaN"}, "g/L", "mg/L"))
-        self.assertIsNone(clean.conversion_factor({}, {**fixed, "factor": "0"}, "g/L", "mg/L"))
+        # A bare factor applies only to its declared pair; other pairs fall through
+        # to dimensional analysis with the origin recorded in the note.
+        self.assertTrue(clean.conversion_factor({}, fixed, "kg/L", "mg/L", with_note=True)[1].startswith("builtin"))
+        # An invalid declared factor blocks the pair instead of silently falling back.
+        self.assertIsNone(clean.conversion_factor({}, {**fixed, "factor": "NaN"}, "g/L", "mg/L", with_note=True))
+        self.assertIsNone(clean.conversion_factor({}, {**fixed, "factor": "0"}, "g/L", "mg/L", with_note=True))
+        self.assertIsNone(clean.conversion_factor({}, {"factor": "1000"}, "mmol/L", "mg/L"))
 
 
 if __name__ == "__main__":

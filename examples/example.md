@@ -33,7 +33,7 @@ python /skills/weekly-skill/scripts/verify_report.py \
 
 ```json
 {
-  "case_id": "synthetic-contract-v4",
+  "case_id": "synthetic-contract-v5",
   "status": "ok",
   "cleaned_table": "deliverables/final.csv",
   "quality_report": "deliverables/report.json",

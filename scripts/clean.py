@@ -85,6 +85,10 @@ def cell_text(value):
 
 def decode_best(raw: bytes):
     """Prefer strict UTF-8, then CJK-supported GB18030, then single-byte encodings."""
+    for bom, encoding in ((b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"),
+                          (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16")):
+        if raw.startswith(bom):
+            return raw.decode(encoding), encoding
     for encoding in ("utf-8-sig", "utf-8"):
         try:
             text = raw.decode(encoding)
@@ -175,9 +179,73 @@ def _json_records(data):
     raise ValueError("JSON table must be an array of objects or contain rows/records/data")
 
 
+def _xlsx_table(raw: bytes, path: Path):
+    try:
+        import openpyxl
+    except ImportError as exc:
+        raise ValueError("XLSX input requires openpyxl; export the sheet as CSV if it is unavailable") from exc
+    workbook = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+    sheet = workbook.worksheets[0]
+    records = [[cell_text(value) for value in row] for row in sheet.iter_rows(values_only=True)]
+    while records and all(value == "" for value in records[-1]):
+        records.pop()
+    if not records:
+        raise ValueError("Empty table")
+    headers = records[0]
+    if not headers or any(not header.strip() for header in headers):
+        raise ValueError("Blank header")
+    if len(set(headers)) != len(headers):
+        raise ValueError("Duplicate headers")
+    rows, blank_rows = [], 0
+    for row_number, values in enumerate(records[1:], start=1):
+        if all(value == "" for value in values):
+            blank_rows += 1
+            continue
+        if len([value for value in values if value != ""]) > len(headers):
+            raise ValueError(f"Data row {row_number} has more non-empty cells than the header")
+        rows.append(dict(zip(headers, list(values) + [""] * (len(headers) - len(values)))))
+    return headers, rows, blank_rows
+
+
+def parse_any_datetime(text):
+    """ISO first; then unambiguous Y/M/D variants. Never guesses D/M ordering."""
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        pass
+    for pattern in ("%Y/%m/%d", "%Y.%m.%d", "%Y%m%d", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M"):
+        try:
+            return datetime.strptime(text, pattern)
+        except ValueError:
+            continue
+    return None
+
+
+def infer_dtype(values):
+    nonblank = [cell_text(value).strip() for value in values if cell_text(value).strip()]
+    if not nonblank:
+        return "text"
+    numeric = 0
+    for value in nonblank:
+        if parse_number(value)[1] == "ok" or missing_kind(value, {}) in {"missing", "not_detected", "below_lod"}:
+            numeric += 1
+    if numeric / len(nonblank) >= 0.9:
+        return "numeric"
+    if sum(parse_any_datetime(value) is not None for value in nonblank) / len(nonblank) >= 0.9:
+        return "datetime"
+    return "text"
+
+
 def read_table(path: Path):
     raw = path.read_bytes()
     suffix = path.suffix.lower()
+    if suffix == ".xlsx":
+        headers, rows, blank_rows = _xlsx_table(raw, path)
+        return {
+            "name": path.name, "path": path, "raw": raw, "encoding": "utf-8",
+            "delimiter": None, "format": "xlsx", "headers": headers,
+            "rows": rows, "raw_rows": deepcopy(rows), "blank_rows": blank_rows,
+        }
     if suffix in {".json", ".jsonl", ".ndjson"}:
         text, encoding = decode_best(raw)
         if suffix in {".jsonl", ".ndjson"}:
@@ -250,14 +318,16 @@ def parse_number(value):
     if isinstance(value, (int, float, Decimal)):
         number = Decimal(str(value))
         return (number, "ok") if number.is_finite() else (None, "unparsable")
-    text = str(value).strip()
+    text = unicodedata.normalize("NFKC", str(value).strip())
+    for variant in ("−", "‐", "‑", "–"):
+        text = text.replace(variant, "-")
     if text.casefold() in GENERAL_MISSING:
         return None, "missing"
     if text.casefold() in NOT_DETECTED:
         return None, "not_detected"
     if text.startswith("<") or text.casefold() in BELOW_LOD:
         return None, "below_lod"
-    normalized = text.replace("−", "-").replace("\u00a0", "").replace(" ", "")
+    normalized = text.replace("\u00a0", "").replace(" ", "")
     if re.fullmatch(r"[+-]?\d{1,3}(,\d{3})+(\.\d+)?([eE][+-]?\d+)?", normalized):
         normalized = normalized.replace(",", "")
     try:
@@ -292,7 +362,7 @@ def missing_kind(value, spec: dict):
     if folded in sentinels_for(spec):
         return "missing"
     try:
-        if Decimal(text.replace("−", "-")) == 0:
+        if Decimal(unicodedata.normalize("NFKC", text).replace("−", "-")) == 0:
             return "true_zero"
     except (InvalidOperation, ValueError):
         pass
@@ -562,36 +632,97 @@ def _finite_positive_factor(value):
     return factor if factor.is_finite() and factor > 0 else None
 
 
-def conversion_factor(config: dict, spec: dict, source, target):
+UNIT_PREFIX_EXPONENTS = {"k": 3, "h": 2, "da": 1, "d": -1, "c": -2, "m": -3, "u": -6, "n": -9, "p": -12}
+UNIT_BASES = ("mol", "g", "l")
+
+
+def _unit_term(term):
+    """Return (base, exponent) for a prefixed SI term such as mg, μL, mmol."""
+    text = canonical_unit(term).replace("μ", "u").replace("µ", "u")
+    for base in UNIT_BASES:
+        if text == base:
+            return base, 0
+        if text.endswith(base) and len(text) > len(base):
+            prefix = text[: -len(base)]
+            if prefix in UNIT_PREFIX_EXPONENTS:
+                return base, UNIT_PREFIX_EXPONENTS[prefix]
+    return None
+
+
+def builtin_unit_factor(source, target):
+    """Dimensional analysis for prefixed SI mass/volume/amount units.
+
+    mg/L -> μg/mL is exact arithmetic (1e-3 g / 1 L = 1e-6 g / 1e-3 L), not a
+    guess. Units with different bases (e.g. mmol/L -> mg/L) need a molar mass
+    and are therefore not converted.
+    """
+    def dimensions(unit):
+        text = canonical_unit(unit).casefold().replace("per", "/").replace("μ", "u").replace("µ", "u")
+        parts = [part for part in text.split("/") if part]
+        if not parts or len(parts) > 2:
+            return None
+        terms = [_unit_term(part) for part in parts]
+        if any(term is None for term in terms):
+            return None
+        result = {terms[0][0]: terms[0][1]}
+        if len(terms) == 2:
+            base, exponent = terms[1]
+            result[base] = result.get(base, 0) - exponent
+        return result
+
+    source_dims, target_dims = dimensions(source), dimensions(target)
+    if not source_dims or not target_dims or source_dims.keys() != target_dims.keys():
+        return None
+    exponent = sum(source_dims[base] - target_dims[base] for base in source_dims)
+    factor = Decimal(10) ** exponent
+    note = f"builtin dimensional analysis: {cell_text(source)} -> {cell_text(target)} = 10^{exponent}"
+    return factor, note
+
+
+def conversion_factor(config: dict, spec: dict, source, target, with_note=False):
     if canonical_unit(source) == canonical_unit(target):
-        return Decimal(1)
+        result = (Decimal(1), "identity: source and target units are identical")
+        return result if with_note else result[0]
     conversion = spec.get("unit_conversion")
     if isinstance(conversion, dict) and canonical_unit(conversion.get("from")) == canonical_unit(source) \
             and canonical_unit(conversion.get("to")) == canonical_unit(target) and conversion.get("factor") is not None:
-        return _finite_positive_factor(conversion["factor"])
+        factor = _finite_positive_factor(conversion["factor"])
+        result = (factor, f"dictionary unit_conversion {cell_text(source)} -> {cell_text(target)}") if factor is not None else None
+        return result if with_note else (result[0] if result else None)
     # A bare field factor is valid only for a fixed, explicitly declared unit
     # pair. With unit_field, mixed source units require unit_conversion entries.
     if spec.get("factor") is not None and not spec.get("unit_field") \
             and spec.get("unit") is not None and spec.get("target_unit") is not None \
             and canonical_unit(spec.get("unit")) == canonical_unit(source) \
             and canonical_unit(spec.get("target_unit")) == canonical_unit(target):
-        return _finite_positive_factor(spec["factor"])
+        factor = _finite_positive_factor(spec["factor"])
+        result = (factor, f"dictionary field factor {cell_text(source)} -> {cell_text(target)}") if factor is not None else None
+        return result if with_note else (result[0] if result else None)
     conversions = config.get("unit_conversions", {})
     if isinstance(conversions, dict):
         for key, value in conversions.items():
             if isinstance(value, dict) and "from" in value and "to" in value:
                 if canonical_unit(value["from"]) == canonical_unit(source) and canonical_unit(value["to"]) == canonical_unit(target) and value.get("factor") is not None:
-                    return _finite_positive_factor(value["factor"])
+                    factor = _finite_positive_factor(value["factor"])
+                    result = (factor, f"dictionary unit_conversions {cell_text(key)}") if factor is not None else None
+                    return result if with_note else (result[0] if result else None)
             parts = re.split(r"->|\||,", cell_text(key))
             if len(parts) == 2 and canonical_unit(parts[0]) == canonical_unit(source) and canonical_unit(parts[1]) == canonical_unit(target):
                 factor = value.get("factor") if isinstance(value, dict) else value
                 if factor is not None:
-                    return _finite_positive_factor(factor)
+                    factor = _finite_positive_factor(factor)
+                    result = (factor, f"dictionary unit_conversions {cell_text(key)}") if factor is not None else None
+                    return result if with_note else (result[0] if result else None)
     elif isinstance(conversions, list):
         for item in conversions:
             if isinstance(item, dict) and canonical_unit(item.get("from")) == canonical_unit(source) and canonical_unit(item.get("to")) == canonical_unit(target) and item.get("factor") is not None:
-                return _finite_positive_factor(item["factor"])
-    return None
+                factor = _finite_positive_factor(item["factor"])
+                result = (factor, "dictionary unit_conversions entry") if factor is not None else None
+                return result if with_note else (result[0] if result else None)
+    result = builtin_unit_factor(source, target)
+    if result is None:
+        return None if with_note else None
+    return result if with_note else result[0]
 
 
 def _precision(value: Decimal, spec: dict):
@@ -624,7 +755,7 @@ def process_table(table: dict, config: dict, output: Path, safe_name: str):
         raise ValueError("Header mapping creates duplicate fields")
     rows = [{headers[index]: row[source] for index, source in enumerate(source_headers)} for row in rows]
     source_for_header = dict(zip(headers, source_headers))
-    changes, issues, unresolved = [], [], []
+    changes, issues, unresolved, assumptions = [], [], [], []
     if not rows:
         unresolved.append({"table": name, "reason": "Table has a header but no data rows"})
     snapshot_rel = f"snapshots/{safe_name}{table['path'].suffix.lower()}"
@@ -637,9 +768,31 @@ def process_table(table: dict, config: dict, output: Path, safe_name: str):
                 "table": name, "row": 0, "field": old, "raw_value": old, "new_value": new,
                 "action": "rename_header", "rule_id": "fmt-header-map", "source": "rules.header_map/source_name",
             })
+    # Evidence-based inference replaces "no rule -> partial". A column the
+    # dictionary does not describe receives a dtype inferred from its values;
+    # the inference is recorded as an assumption with the evidence ratio.
+    fields = config.setdefault("fields", {})
     for column in headers:
-        if column not in config.get("fields", {}):
-            unresolved.append({"table": name, "field": column, "reason": "No field-level machine-readable rule; reversible encoding repair only"})
+        if column in fields:
+            continue
+        values = [row[column] for row in rows]
+        inferred = infer_dtype(values)
+        fields[column] = {"dtype": inferred, "_inferred": True, "_sources": [f"inferred:{name}:{column}"]}
+        assumptions.append({"table": name, "field": column, "kind": "inferred_dtype", "value": inferred,
+                            "evidence": f"no dictionary rule; dtype inferred from {len(values)} retained source values"})
+    # Numeric sentinels widely used by instrument exports are recognised for
+    # numeric fields even when the dictionary omits them; recorded per field.
+    numeric_dtypes = {"numeric", "number", "integer", "int", "float", "decimal"}
+    for column in headers:
+        spec = fields.get(column, {})
+        if str(spec.get("dtype", "")).casefold() not in numeric_dtypes or spec.get("missing_sentinel"):
+            continue
+        present = {cell_text(row[column]).strip() for row in rows} & {"-999", "-999.0", "-9999", "-9999.0"}
+        if present:
+            spec["missing_sentinel"] = sorted(present)
+            spec["_sentinel_inferred"] = True
+            assumptions.append({"table": name, "field": column, "kind": "inferred_missing_sentinel",
+                                "value": sorted(present), "evidence": "numeric sentinel present in a numeric field without a declared sentinel"})
     invalid_numeric_maps = {
         column for column in headers
         if str(config.get("fields", {}).get(column, {}).get("dtype", "")).casefold() in {"numeric", "number", "integer", "int", "float", "decimal"}
@@ -749,18 +902,21 @@ def process_table(table: dict, config: dict, output: Path, safe_name: str):
                     if not source_unit:
                         source_unit = spec.get("unit")
                     if target_unit:
-                        factor = conversion_factor(config, spec, source_unit, target_unit)
+                        factor_note = conversion_factor(config, spec, source_unit, target_unit, with_note=True)
+                        factor = factor_note[0] if factor_note else None
                         if factor is None:
                             state.append("unknown_unit")
                             unresolved.append({"table": name, "row": row_index + 1, "field": column,
                                                "value": row[column], "unit": source_unit,
-                                               "reason": f"Missing declared factor {source_unit} -> {target_unit} for {kind}; original retained"})
+                                               "reason": f"No declared or dimensional factor {source_unit} -> {target_unit} for {kind}; original retained"})
                         else:
+                            if factor_note[1].startswith("builtin"):
+                                assumptions.append({"table": name, "field": column, "kind": "builtin_unit_factor", "value": factor_note[1]})
                             if lod_threshold is not None:
                                 converted_threshold = _precision(lod_threshold * factor, spec)
                                 normalized = "<" + decimal_text(converted_threshold)
                                 add_change(row_index, column, row[column], normalized,
-                                           "unit-lod-convert", "convert_lod_threshold", "dictionary unit/factor")
+                                           "unit-lod-convert", "convert_lod_threshold", factor_note[1])
                                 row[column] = normalized
                                 applied.append("unit-lod-convert")
                                 converted.add((row_index, column))
@@ -795,19 +951,21 @@ def process_table(table: dict, config: dict, output: Path, safe_name: str):
                     parsed = None
             elif dtype in {"date", "datetime"}:
                 text = row[column]
-                try:
-                    parsed_datetime = datetime.fromisoformat(text.replace("Z", "+00:00"))
-                    if spec.get("normalise_datetime") or spec.get("normalize_datetime"):
+                parsed_datetime = parse_any_datetime(text)
+                if parsed_datetime is not None:
+                    non_iso = "T" not in text and text.replace("Z", "+00:00") != parsed_datetime.isoformat()
+                    if spec.get("normalise_datetime") or spec.get("normalize_datetime") or non_iso:
                         normalized = parsed_datetime.isoformat()
-                        add_change(row_index, column, row[column], normalized, "fmt-datetime", "normalize_datetime")
+                        add_change(row_index, column, row[column], normalized, "fmt-datetime", "normalize_datetime",
+                                   "inferred datetime dtype" if spec.get("_inferred") else "declared datetime rule")
                         row[column] = normalized
                         applied.append("fmt-datetime")
                         converted.add((row_index, column))
                     if parsed_datetime.tzinfo is None:
                         state.append("timezone_unspecified")
-                except ValueError:
+                else:
                     state.append("unparsable")
-                    unresolved.append({"table": name, "row": row_index + 1, "field": column, "value": text, "reason": "Non-ISO datetime; no format guessed"})
+                    unresolved.append({"table": name, "row": row_index + 1, "field": column, "value": text, "reason": "Unrecognised datetime; day/month ordering is never guessed"})
 
             value_map = spec.get("value_map")
             if column not in invalid_numeric_maps and isinstance(value_map, dict) and row[column] in value_map:
@@ -830,14 +988,19 @@ def process_table(table: dict, config: dict, output: Path, safe_name: str):
                 source_unit = spec.get("unit")
             unit_succeeded = not target_unit or canonical_unit(source_unit) == canonical_unit(target_unit)
             if target_unit and parsed is not None and not unit_succeeded:
-                factor = conversion_factor(config, spec, source_unit, target_unit)
+                factor_note = conversion_factor(config, spec, source_unit, target_unit, with_note=True)
+                factor = factor_note[0] if factor_note else None
                 if factor is None:
                     state.append("unknown_unit")
-                    unresolved.append({"table": name, "row": row_index + 1, "field": column, "value": row[column], "unit": source_unit, "reason": f"Missing declared factor {source_unit} -> {target_unit}; original retained"})
+                    unresolved.append({"table": name, "row": row_index + 1, "field": column, "value": row[column], "unit": source_unit, "reason": f"No declared or dimensional factor {source_unit} -> {target_unit}; original retained"})
                 else:
+                    if factor_note[1].startswith("builtin"):
+                        assumptions.append({"table": name, "field": column, "kind": "builtin_unit_factor", "value": factor_note[1]})
                     converted_number = parsed * factor
                     normalized = decimal_text(converted_number)
-                    add_change(row_index, column, row[column], normalized, "unit-convert", "convert_unit", "dictionary unit/factor")
+                    if factor_note[1].startswith("builtin") and "." in normalized:
+                        normalized = normalized.rstrip("0").rstrip(".")
+                    add_change(row_index, column, row[column], normalized, "unit-convert", "convert_unit", factor_note[1])
                     row[column] = normalized
                     applied.append("unit-convert")
                     converted.add((row_index, column))
@@ -863,12 +1026,14 @@ def process_table(table: dict, config: dict, output: Path, safe_name: str):
             qc_unit = spec.get("qc_unit")
             comparison_unit = target_unit or spec.get("unit")
             if parsed is not None and qc_unit and comparison_unit and canonical_unit(qc_unit) != canonical_unit(comparison_unit):
-                factor = conversion_factor(config, spec, qc_unit, comparison_unit)
+                factor_note = conversion_factor(config, spec, qc_unit, comparison_unit, with_note=True)
+                factor = factor_note[0] if factor_note else None
                 if factor is None:
                     state.append("unknown_unit")
-                    unresolved.append({"table": name, "row": row_index + 1, "field": column, "reason": f"Missing QC-unit factor {qc_unit} -> {comparison_unit}; range check not performed"})
-                    minimum = maximum = None
+                    unresolved.append({"table": name, "row": row_index + 1, "field": column, "reason": f"No declared or dimensional QC-unit factor {qc_unit} -> {comparison_unit}; range check not performed"})
                 else:
+                    if factor_note[1].startswith("builtin") and not any(item["kind"] == "builtin_unit_factor" and item.get("field") == column for item in assumptions):
+                        assumptions.append({"table": name, "field": column, "kind": "builtin_unit_factor", "value": factor_note[1]})
                     minimum = Decimal(cell_text(minimum)) * factor if minimum is not None else None
                     maximum = Decimal(cell_text(maximum)) * factor if maximum is not None else None
             if parsed is not None and (minimum is not None or maximum is not None):
@@ -907,6 +1072,21 @@ def process_table(table: dict, config: dict, output: Path, safe_name: str):
             key_mappings.append({"row": row_index + 1, "raw_key": [row[key] for key in keys], "normalized_key": list(normalized)})
     policy = cell_text(config.get("duplicate_policy", "report")).casefold()
     keep_rule = cell_text(config.get("keep", config.get("keep_rule", "first"))).casefold()
+    policy_inferred = False
+    if "duplicate_policy" not in config and keys:
+        # The workorder is an explicit instruction source: a step that asks to
+        # remove duplicates authorises deletion on the declared key, unless it
+        # asks only to flag/report them.
+        workorder_text = " ".join(cell_text(step.get("requirement", step.get("description", "")) if isinstance(step, dict) else step)
+                                  for step in (config.get("workorder") or []))
+        remove = re.search(r"去重|删除重复|去除重复|移除重复|剔除重复|删除.*重复|dedup|drop\s*duplic|remove\s*duplic", workorder_text, re.I)
+        report_only = re.search(r"仅报告|只报告|仅标记|只标记|标记重复|不要删除|不得删除|report\s*only|flag\s*only|without\s*remov", workorder_text, re.I)
+        if remove and not report_only:
+            policy, policy_inferred = "drop", True
+            if "keep" not in config and "keep_rule" not in config:
+                keep_rule = "most_complete"
+            assumptions.append({"table": name, "kind": "inferred_duplicate_policy", "value": {"duplicate_policy": "drop", "keep": keep_rule},
+                                "evidence": f"no explicit policy; workorder step requires duplicate removal: {remove.group(0)!r}"})
     valid_policies = {"report", "drop", "drop_duplicates", "deduplicate"}
     valid_keep_rules = {"first", "last", "most_complete", "latest"}
     deletion_safe = True
@@ -954,7 +1134,9 @@ def process_table(table: dict, config: dict, output: Path, safe_name: str):
                 changes.append({
                     "table": name, "row": idx + 1, "field": "__row__",
                     "raw_value": raw_rows[idx], "new_value": None, "action": "drop_duplicate",
-                    "rule_id": f"dedupe-{keep_rule}", "source": "explicit primary_key + duplicate_policy=drop",
+                    "rule_id": f"dedupe-{keep_rule}",
+                    "source": "declared primary_key + duplicate_policy=drop" if not policy_inferred
+                              else "declared primary_key + duplicate removal required by workorder (policy inferred)",
                 })
         else:
             reason = "Duplicate key found without explicit deletion authorization; all rows retained" if policy == "report" else "Duplicate deletion rule is not fully valid; all rows in this group retained"
@@ -1041,7 +1223,7 @@ def process_table(table: dict, config: dict, output: Path, safe_name: str):
         "name": name, "path": table["path"], "headers": headers, "rows": rows,
         "retained": retained, "keys": keys, "config": config, "report": report,
         "changes": changes, "issues": issues, "unresolved": unresolved,
-        "duplicates": duplicate_groups, "key_mappings": key_mappings,
+        "duplicates": duplicate_groups, "key_mappings": key_mappings, "assumptions": assumptions,
     }
 
 
@@ -1118,6 +1300,7 @@ def infer_action(requirement: str):
         ("format", ("格式", "日期", "format", "parse")),
         ("chart", ("图", "chart", "plot", "visual")),
         ("verification", ("自检", "核验", "复核", "verify", "validation")),
+        ("database", ("数据库", "database", "sqlite", "sql", "建表")),
         ("preflight", ("读取", "读入", "检查输入", "read input", "inspect input")),
         ("report", ("报告", "输出", "保存", "report", "质量", "export", "deliver")),
     ):
@@ -1138,7 +1321,7 @@ def evaluate_workorder(rules, results, unresolved, chart_records):
         if action in {"dedupe", "duplicate", "duplicates"}:
             if not results or any(not result["keys"] for result in results):
                 status = "partial"
-            if any(result["duplicates"] and result["config"].get("duplicate_policy", "report") == "report" for result in results):
+            if any(result["duplicates"] and result["report"].get("duplicate_policy") in {"report", None} for result in results):
                 status = "partial"
             evidence.append("duplicates.json")
         elif action in {"unit", "convert", "conversion"}:
@@ -1169,6 +1352,10 @@ def evaluate_workorder(rules, results, unresolved, chart_records):
             # verify_report.py is unconditionally invoked before autopilot exits;
             # a failed verification returns nonzero and cannot be hidden here.
             evidence = ["verification.json"]
+        elif action == "database":
+            if not results:
+                status = "partial"
+            evidence = ["schema.sql", "cleaned.sqlite", "field_catalog.csv"]
         elif action in {"report", "quality_report", "missing"}:
             if not results:
                 status = "partial"

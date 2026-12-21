@@ -42,7 +42,7 @@ python scripts/verify_report.py --output /app/output
 
 ## 依赖
 
-Python 3.10+。核心流水线使用标准库，不要求 pandas 或 NumPy。读取 YAML 规则需要环境已有 PyYAML；只有显式请求图表时才需要 matplotlib。所有路径均可通过命令行参数替换，不依赖作者个人文件。
+Python 3.10+。核心流水线使用标准库，不要求 pandas 或 NumPy。读取 YAML 规则需要环境已有 PyYAML，读取 XLSX 需要 openpyxl，绘图需要 matplotlib；缺失时相应功能记为未决或不可用，其余处理照常完成。所有路径均可通过命令行参数替换，不依赖作者个人文件。
 
 ## 本地验证
 

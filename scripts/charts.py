@@ -4,10 +4,102 @@
 from __future__ import annotations
 
 import csv
+import re
 from pathlib import Path
 
 import clean
 from contract import safe_artifact_path
+
+CHART_WORDS = re.compile(r"图|chart|plot|visual|趋势|分布|柱状|散点", re.I)
+TIME_WORDS = re.compile(r"time|date|day|week|month|year|时间|日期", re.I)
+NUMERIC_DTYPES = {"numeric", "number", "integer", "int", "float", "decimal"}
+
+
+def _workorder_text(rules):
+    steps = rules.get("workorder") if isinstance(rules.get("workorder"), list) else []
+    return " ".join(clean.cell_text(step.get("requirement", step.get("description", "")) if isinstance(step, dict) else step) for step in steps)
+
+
+def workorder_requests_chart(rules):
+    return bool(CHART_WORDS.search(_workorder_text(rules)))
+
+
+def _field_dtype(result, column):
+    return str(result["config"].get("fields", {}).get(column, {}).get("dtype", "")).casefold()
+
+
+def infer_chart_configs(rules, results):
+    """Choose charts from the workorder and the cleaned table structure.
+
+    A trend request uses a datetime/time column against numeric fields; a
+    distribution/comparison request uses the declared key (or first text
+    column) against numeric fields. The rationale is recorded per chart.
+    """
+    if not workorder_requests_chart(rules):
+        return []
+    configs = []
+    for result in results:
+        headers = result["headers"]
+        numeric = [column for column in headers if _field_dtype(result, column) in NUMERIC_DTYPES]
+        if not numeric:
+            continue
+        time_column = next((column for column in headers
+                            if _field_dtype(result, column) in {"date", "datetime"} or TIME_WORDS.search(column)), None)
+        stem = Path(result["report"]["cleaned_table"]).stem
+        if time_column and time_column not in numeric:
+            for y_field in numeric[:3]:
+                configs.append({"name": f"{stem}_{y_field}_trend", "table": result["name"], "x": time_column,
+                                "y": y_field, "kind": "line",
+                                "rationale": f"workorder requests a chart; time column {time_column!r} against numeric {y_field!r}; retained cleaned values only"})
+            continue
+        key_column = (result["keys"] or [None])[0] or next((column for column in headers if column not in numeric), None)
+        if key_column:
+            for y_field in numeric[:3]:
+                configs.append({"name": f"{stem}_{y_field}_by_{key_column}", "table": result["name"], "x": key_column,
+                                "y": y_field, "kind": "bar",
+                                "rationale": f"workorder requests a chart; no time column, so key {key_column!r} against numeric {y_field!r}; retained cleaned values only"})
+    return configs
+
+
+def quality_overview(quality: dict, output: Path):
+    """Default field-level issue chart; counts come from the final audit report."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError as exc:
+        return {"name": "quality_overview", "status": "unavailable", "reason": f"matplotlib unavailable: {exc}"}
+    labels, missing, outliers, unparsable = [], [], [], []
+    for table in quality.get("tables", []):
+        for field in table.get("fields", []):
+            if field["missing_clean"] + field["outliers"] + field["unparsable"] == 0:
+                continue
+            labels.append(f"{table['table']}:{field['field']}")
+            missing.append(field["missing_clean"])
+            outliers.append(field["outliers"])
+            unparsable.append(field["unparsable"])
+    figure, axis = plt.subplots(figsize=(max(7.2, 0.5 * max(len(labels), 1)), 4.4), dpi=150)
+    if labels:
+        positions = range(len(labels))
+        axis.bar(positions, missing, label="missing", color="#c0504d")
+        axis.bar(positions, outliers, bottom=missing, label="outlier (flag_keep)", color="#e8a33d")
+        axis.bar(positions, unparsable, bottom=[m + o for m, o in zip(missing, outliers)], label="unparsable", color="#8064a2")
+        axis.set_xticks(list(positions))
+        axis.set_xticklabels(labels, rotation=30, ha="right", fontsize=8)
+        axis.legend(fontsize=8)
+    else:
+        axis.text(0.5, 0.5, "No field-level issues in retained rows", ha="center", va="center")
+        axis.set_xticks([])
+        axis.set_yticks([])
+    axis.set_ylabel("cells (retained rows)")
+    axis.set_title(f"Field-level data quality issues: {quality.get('case_id', '')}")
+    figure.tight_layout()
+    destination = output / "charts" / "quality_overview.png"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    figure.savefig(destination, bbox_inches="tight")
+    plt.close(figure)
+    return {"name": "quality_overview", "status": "generated", "path": "charts/quality_overview.png",
+            "reason": "default overview of missing/outlier/unparsable counts per field from the final audit report"}
 
 
 def _configs(value):
@@ -134,6 +226,6 @@ def generate_charts(value, results, output: Path):
             "name": name, "status": "generated", "table": result["name"], "kind": kind,
             "x": x_field, "y": y_field, "path": relative, "data": data_rel,
             "points": len(points), "skipped_non_numeric": skipped,
-            "selection_reason": "explicit chart configuration; no aggregation or population inference",
+            "selection_reason": config.get("rationale") or "explicit chart configuration; no aggregation or population inference",
         })
     return records, unresolved

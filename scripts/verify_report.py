@@ -81,6 +81,16 @@ def parse_snapshot_json(value):
 
 def snapshot_rows(report, raw: bytes):
     encoding = report["encoding"]
+    if report["source_format"] == "xlsx":
+        import openpyxl
+        sheet = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True).worksheets[0]
+        records = [[text(value) for value in row] for row in sheet.iter_rows(values_only=True)]
+        while records and all(value == "" for value in records[-1]):
+            records.pop()
+        headers = records[0]
+        rows = [dict(zip(headers, list(values) + [""] * (len(headers) - len(values)))) for values in records[1:]
+                if not all(value == "" for value in values)]
+        return headers, rows
     if report["source_format"] in {"json", "jsonl"}:
         decoded = raw.decode(encoding)
         if report["source_format"] == "jsonl":

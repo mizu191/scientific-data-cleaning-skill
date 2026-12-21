@@ -83,15 +83,18 @@ python /skills/weekly-skill/scripts/verify_report.py --output /app/output
 | 键 | 默认与含义 |
 |---|---|
 | `primary_key` | 字符串或字符串数组；也支持 `dedupe_keys/key_fields/keys/key` |
-| `duplicate_policy` | `report`（默认）或 `drop`；只有 `drop` 授权删行 |
-| `keep` / `keep_rule` | `first`（默认）、`last`、`most_complete`、`latest` |
+| `duplicate_policy` | `report`（默认）或 `drop`；未声明时，工单步骤要求删除重复即视为 `drop` 授权并记录假设 |
+| `keep` / `keep_rule` | `first`（默认）、`last`、`most_complete`、`latest`；工单推断的删除默认 `most_complete` |
 | `timestamp_field` | `latest` 使用的显式时间字段 |
 | `header_map` | 原始表头到规范表头的显式映射 |
 | `fields` | 字段规则对象或数组 |
 | `tables` | 按文件名、stem 或 `*` 的逐表覆盖 |
 | `unit_conversions` | 显式单位因子映射 |
 | `workorder` | 工单步骤及动作 |
-| `chart/charts/plot` | 可选的显式图表配置 |
+| `chart/charts/plot` | 可选的显式图表配置；未配置且工单要求绘图时按表结构自动选择 |
+| `workorder` | 工单步骤及动作；也是去重授权、图表选择和数据库导出的依据 |
+
+字典未描述的列不产生未决项：按取值推断 `numeric`（≥90% 可解析或特殊值）、`datetime`（≥90% 可解析日期）或 `text`，推断结果写入 `result.json` 与 `quality_report.json` 的 `assumptions`，以及 `field_catalog.csv` 的 `inferred` 列。
 
 字段键及别名：
 
@@ -119,19 +122,19 @@ python /skills/weekly-skill/scripts/verify_report.py --output /app/output
 
 ## 5. 数值、缺失与单位口径
 
-1. 通用空值仅含空串、NA、N/A、null、None、NaN；`-999` 等数字哨兵必须由字段显式声明。
+1. 通用空值仅含空串、NA、N/A、null、None、NaN；字段 `missing_sentinel` 优先。数值字段中未声明但出现的 `-999`、`-9999` 按缺失哨兵处理，并按字段记录 `inferred_missing_sentinel` 假设；其他数字不推断。
 2. `ND/not detected/未检测/未检出` 标为 `not_detected`，保留原值。
 3. `<0.1` 等标为 `below_lod`，保留 `<`；阈值换算需要明确因子，且不当作普通观测执行 QC。`<LOD/<LOQ` 作为声明的符号哨兵处理；`<abc` 等既非数值也非符号哨兵的内容，无论是否声明目标单位都标为未解析，不因恒等因子而静默通过。
 4. 数值 0 标为 `true_zero`，不与缺失合并。
 5. 数值用有限 `Decimal` 解析，支持科学计数法、U+2212 负号、非换行空格和无歧义千分位。NaN、无穷大和非法数值不参与比较，不转成 0。
 6. `decimal_places` 和 `significant_figures` 只有显式声明才启用；固定点输出保留声明的小数位和尾零。
-7. 单位因子只能来自字典/工单，必须是有限正数。裸 `factor` 只作用于固定且明确声明的 `unit → target_unit`；存在 `unit_field` 的混合单位行必须由 `unit_conversion` 或顶层单位映射逐对声明，不能把同一因子套到未声明单位。
-8. 单位相同的恒等转换不需要外部因子；`mg/L → μg/mL` 等物理关系不会由程序擅自补入。`qc_unit` 与目标单位不同且未声明因子时，保留原值并明确“未执行范围判定”。QC 上下限先统一验证为有限 Decimal；非法、非有限或上下限颠倒时禁用该字段范围检查并记为未决，不能呈现为“无异常”。
+7. 单位因子首先来自字典/工单，必须是有限正数。裸 `factor` 只作用于固定且明确声明的 `unit → target_unit`；存在 `unit_field` 的混合单位行由 `unit_conversion` 或顶层单位映射逐对声明。
+8. 字典未声明的单位对按前缀 SI 量纲分析换算，仅限质量（g）、体积（L）、物质的量（mol）及其比值，例如 `mg/L → μg/mL = ×1`、`g/L → mg/L = ×1000`、`mg/dL → mg/L = ×10`；每条变更的 `source` 记录推导式，`assumptions` 记录 `builtin_unit_factor`。基准不同的单位（如 `mmol/L → mg/L`，需要摩尔质量）不换算并保留为未决。非法声明的因子阻断该单位对，不回退到量纲分析。`qc_unit` 同样适用。QC 上下限先统一验证为有限 Decimal；非法、非有限或上下限颠倒时禁用该字段范围检查并记为未决，不能呈现为“无异常”。
 9. 数值字段不允许同时使用 `value_map`；该组合会保留数值语义、跳过映射并记为未决，避免映射后的文本继续参与旧数值的换算或精度处理。
 
 ## 6. 编码与结构
 
-严格 UTF-8 优先；合法且含较高 CJK 占比的 GB18030 其次；最后才回退 CP1252/Latin-1。mojibake 只在高置信标记字符减少时迭代反转，例如 `Ã‚Âµ → µ`、`æ±‚è§£ → 求解`。合法 `µg/mL`、中文和科学符号不改动。
+严格 UTF-8 优先；带 BOM 的 UTF-16/UTF-32 按 BOM 解码；合法且含较高 CJK 占比的 GB18030 其次；最后才回退 CP1252/Latin-1。mojibake 只在高置信标记字符减少时迭代反转，例如 `Ã‚Âµ → µ`、`æ±‚è§£ → 求解`。合法 `µg/mL`、中文和科学符号不改动。数值解析先做 NFKC 归一，因此全角数字与各类负号可直接解析。XLSX 读取第一个工作表，需要 openpyxl。
 
 所有单元格的结构修复先于字段语义处理，避免单位列尚未修复就开始换算。原始字节在解析前复制到 `snapshots/` 并记录 SHA-256。
 
@@ -139,7 +142,7 @@ python /skills/weekly-skill/scripts/verify_report.py --output /app/output
 
 比较键执行 `Unicode NFKC + casefold + 连续空白归一`，只用于比较，不改写输出键。缺失主键分量的行保留、记入未决项且不合并；复合主键任一声明列缺失时，整张表禁用分组与删除，不能退化为剩余列去重。`most_complete` 将声明缺失和通用空值排除在完整度之外，ND、低于检出限和真值 0 均是有语义的值。
 
-默认 `report` 保留所有重复行并产生未决项。显式 `drop` 才按 `keep` 删除，保存 `duplicates/*.dropped.csv`、组号、键映射和行映射。未知策略或保留规则会禁用删除；`latest` 必须具有可解析的 ISO 时间字段，任一时间无效或时区状态不可比较时保留整个重复组。验证器逐组检查实际授权删除的键是否只剩一行，同时允许异常组以未决状态完整保留。
+默认 `report` 保留所有重复行并产生未决项。显式 `drop`，或未声明策略且工单步骤要求去重/删除重复（不含“仅标记/不要删除”字样）而推断出的 `drop`，按 `keep` 删除并保存 `duplicates/*.dropped.csv`、组号、键映射和行映射；推断过程记录 `inferred_duplicate_policy` 假设，变更记录来源标明“workorder”。未知策略或保留规则会禁用删除；`latest` 必须具有可解析的时间字段，任一时间无效或时区状态不可比较时保留整个重复组。验证器逐组检查实际授权删除的键是否只剩一行，同时允许异常组以未决状态完整保留。
 
 跨表对齐保留每张表的行号数组，不因重复键而覆盖先前记录；缺失键不参与实体构造。每个字段只在实际包含该实体及该字段的表之间比较，第三张表缺少该列不会掩盖前两张表的冲突。数值按 Decimal 比较，否则按清洗后文本比较。缺失值不用于填补或强行制造一致，冲突列出所有观测。
 
